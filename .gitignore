@@ -1,0 +1,19 @@
+# Virtual environments
+.venv/
+.venv_rocm/
+
+# Large model weights, offload caches, and build outputs
+qwen4_offload/
+__pycache__/
+*.py[cod]
+*.dll
+*.obj
+*.lib
+*.exp
+*.hsaco
+*.bin
+*.npy
+*.safetensors
+*.log
+.DS_Store
+Thumbs.db
