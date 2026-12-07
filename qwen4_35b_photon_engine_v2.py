@@ -3146,19 +3146,235 @@ class VectorizedQwen4HopfieldCache:
         scaling: float,
     ) -> torch.Tensor:
         """
-        投機的検証用: q (H_q, q_len, D), k_new/v_new (H_kv, q_len, D) を厳密因果で追加＆読み出し。
-        単一トークン逐次 `append + top_down_readout` と 100% 厳密一致を保証する。
+        チャンクプリフィル & 投機的検証用: q (H_q, q_len, D), k_new/v_new (H_kv, q_len, D) を厳密因果で追加＆読み出し。
+        - T <= 4 または Copy-on-Flush スナップショット有効時: 1トークン逐次 `append + top_down_readout` と 100% 厳密一致を維持。
+        - 長文プリフィル (q_len > 4 かつ スナップショット無効時): タイル分割 Single-Softmax + 一括 `append` で高速化。
         """
         q_len = q.shape[1]
         if q_len == 1:
             self.append(k_new, v_new)
             return self.top_down_readout(q, scaling=scaling)
 
-        outs = []
-        for t in range(q_len):
-            self.append(k_new[:, t : t + 1, :], v_new[:, t : t + 1, :])
-            outs.append(self.top_down_readout(q[:, t : t + 1, :], scaling=scaling))
-        return torch.cat(outs, dim=1)
+        if q_len <= 4 or self._active_snapshot is not None:
+            outs = []
+            for t in range(q_len):
+                self.append(k_new[:, t : t + 1, :], v_new[:, t : t + 1, :])
+                outs.append(self.top_down_readout(q[:, t : t + 1, :], scaling=scaling))
+            return torch.cat(outs, dim=1)
+
+        h_q, _, d = q.shape
+        h_kv = k_new.shape[0]
+        if not self.initialized:
+            self._init_buffers(h_kv, d, k_new.dtype, k_new.device)
+        kv_groups = h_q // h_kv
+        cfg = self.cfg
+        bdt = self.buf_dtype
+        need_logit_cast = bdt != torch.float32
+
+        k_cur = k_new.to(bdt) if k_new.dtype != bdt else k_new
+        v_cur = v_new.to(bdt) if v_new.dtype != bdt else v_new
+        out_all = torch.empty((h_q, q_len, d), dtype=q.dtype, device=q.device)
+
+        exact_entries = self.sink_len + self.recent_len
+        if self.num_l1 == 0:
+            q_tile = 16 if exact_entries > 2048 else 32
+            ex_k = self._exact_k[:, :exact_entries, :]
+            ex_v = self._exact_v[:, :exact_entries, :]
+            for qi in range(0, q_len, q_tile):
+                qj = min(qi + q_tile, q_len)
+                qs = qj - qi
+                q_sub = q[:, qi:qj, :].float().view(h_kv, kv_groups, qs, d)
+                q_mat = ((q_sub * scaling).to(bdt) if need_logit_cast else (q_sub * scaling)).reshape(h_kv, kv_groups * qs, d)
+
+                ex_logits = torch.bmm(q_mat, ex_k.transpose(1, 2))
+                cur_logits = torch.bmm(q_mat, k_cur[:, :qj, :].transpose(1, 2))
+                if need_logit_cast:
+                    ex_logits = ex_logits.float()
+                    cur_logits = cur_logits.float()
+
+                c_mask = torch.ones((qs, qj), dtype=torch.bool, device=q.device)
+                c_mask[:, qi:] = torch.tril(torch.ones((qs, qs), dtype=torch.bool, device=q.device))
+                cur_logits.view(h_kv, kv_groups, qs, qj).masked_fill_(~c_mask, float("-inf"))
+
+                all_logits = torch.cat([ex_logits, cur_logits], dim=-1) if exact_entries > 0 else cur_logits
+                all_probs = F.softmax(all_logits, dim=-1)
+                if need_logit_cast:
+                    all_probs = all_probs.to(bdt)
+
+                if exact_entries > 0:
+                    p_ex, p_cur = all_probs.split([exact_entries, qj], dim=-1)
+                    out_t = torch.bmm(p_ex, ex_v)
+                    out_t.baddbmm_(p_cur, v_cur[:, :qj, :])
+                else:
+                    out_t = torch.bmm(all_probs, v_cur[:, :qj, :])
+                out_all[:, qi:qj, :].copy_(out_t.view(h_q, qs, d).to(q.dtype))
+
+            self.last_read_entries = exact_entries + q_len
+            self.append(k_new, v_new)
+            return out_all
+
+        num_g2 = self.num_l2
+        num_l1 = self.num_l1
+        tail_l1_start = self._l2_built_up_to
+        nope_start = int(getattr(cfg, "nope_start_dim", 64))
+        use_nope = bool(getattr(cfg, "use_nope_routing", True)) and 0 < nope_start < d
+        a1, a2 = cfg.l1_atoms, cfg.l2_atoms
+        if num_g2 > 0:
+            n_l2_atoms = num_g2 * a2
+            l2_k_flat = self._l2_k[:, :num_g2].reshape(h_kv, n_l2_atoms, d)
+            l2_v_flat = self._l2_v[:, :num_g2].reshape(h_kv, n_l2_atoms, d)
+            l2_lw = self._l2_lw[:, :num_g2]
+            l2_r = self._l2_r[:, :num_g2]
+            k_open = max(1, min(num_g2, int(math.ceil(num_g2 * cfg.router_open_l2_ratio))))
+
+        q_tile = 32
+        last_read = exact_entries + q_len
+        for qi in range(0, q_len, q_tile):
+            qj = min(qi + q_tile, q_len)
+            qs = qj - qi
+            q_sub = q[:, qi:qj, :].float().view(h_kv, kv_groups, qs, d)
+            q_mat = ((q_sub * scaling).to(bdt) if need_logit_cast else (q_sub * scaling)).reshape(h_kv, kv_groups * qs, d)
+
+            exact_logits = torch.bmm(q_mat, self._exact_k.transpose(1, 2))
+            if need_logit_cast:
+                exact_logits = exact_logits.float()
+            exact_logits.add_(self._exact_lw)
+
+            logits_parts = [exact_logits]
+            split_sizes = [self.exact_cap]
+            v_parts = [self._exact_v]
+            read_entries = exact_entries + qj
+
+            if use_nope:
+                q_ng_r = (q_sub[..., nope_start:].norm(p=2, dim=-1) * cfg.router_radius_gamma).reshape(h_kv, kv_groups * qs, 1, 1)
+            else:
+                q_ng_r = (q_sub.norm(p=2, dim=-1) * cfg.router_radius_gamma).reshape(h_kv, kv_groups * qs, 1, 1)
+
+            cand_idx_parts = []
+            if num_g2 > 0:
+                l2_dots = torch.bmm(q_mat, l2_k_flat.transpose(1, 2))
+                if need_logit_cast:
+                    l2_dots = l2_dots.float()
+                l2_dots_4d = l2_dots.view(h_kv, kv_groups * qs, num_g2, a2)
+                if use_nope:
+                    l2_route_dots = torch.bmm(q_mat[..., nope_start:], l2_k_flat[..., nope_start:].transpose(1, 2))
+                    if need_logit_cast:
+                        l2_route_dots = l2_route_dots.float()
+                    l2_route_4d = l2_route_dots.view(h_kv, kv_groups * qs, num_g2, a2)
+                    group_scores = (l2_route_4d + q_ng_r * l2_r.unsqueeze(1)).amax(dim=(1, 3))
+                else:
+                    group_scores = (l2_dots_4d + q_ng_r * l2_r.unsqueeze(1)).amax(dim=(1, 3))
+
+                open_g_idx = torch.topk(group_scores, k=k_open, dim=-1, sorted=False).indices
+                if k_open < num_g2:
+                    open_g_mask = self._open_g_mask_buf[:, :num_g2]
+                    open_g_mask.zero_()
+                    open_g_mask.scatter_(1, open_g_idx, True)
+                    l2_dots_4d.add_(l2_lw.unsqueeze(1))
+                    l2_dots_4d.masked_fill_(open_g_mask[:, None, :, None], float("-inf"))
+                    logits_parts.append(l2_dots)
+                    split_sizes.append(n_l2_atoms)
+                    v_parts.append(l2_v_flat)
+                    read_entries += (num_g2 - k_open) * a2
+
+                open_l1_idx = (open_g_idx.unsqueeze(-1) * cfg.l2_group_blocks + self._l2_group_offsets).reshape(h_kv, k_open * cfg.l2_group_blocks)
+                cand_idx_parts.append(open_l1_idx)
+
+            if tail_l1_start < num_l1:
+                tail_idx = self._arange_l1[tail_l1_start:num_l1].unsqueeze(0).expand(h_kv, -1)
+                cand_idx_parts.append(tail_idx)
+
+            if cand_idx_parts:
+                cand_l1_idx = cand_idx_parts[0] if len(cand_idx_parts) == 1 else torch.cat(cand_idx_parts, dim=1)
+                num_cand = cand_l1_idx.shape[1]
+                n_l1_atoms = num_cand * a1
+                cap_l1 = self._cap_l1
+
+                flat_l1_idx = (self._head_l1_offsets + cand_l1_idx).reshape(-1)
+                l1_kv_c = torch.index_select(
+                    self._l1_kv.view(h_kv * cap_l1, a1, 2 * d), 0, flat_l1_idx
+                ).view(h_kv, n_l1_atoms, 2 * d)
+                l1_k_c, l1_v_c = l1_kv_c.split(d, dim=-1)
+                l1_meta_c = torch.index_select(
+                    self._l1_meta.view(h_kv * cap_l1, 2, a1), 0, flat_l1_idx
+                ).view(h_kv, num_cand, 2, a1)
+                l1_lw_c = l1_meta_c[:, :, 0, :]
+
+                l1_dots = torch.bmm(q_mat, l1_k_c.transpose(1, 2))
+                if need_logit_cast:
+                    l1_dots = l1_dots.float()
+                l1_dots_4d = l1_dots.view(h_kv, kv_groups * qs, num_cand, a1)
+
+                if cfg.open_to_leaf:
+                    l1_r_c = l1_meta_c[:, :, 1, :]
+                    if use_nope:
+                        l1_route_dots = torch.bmm(q_mat[..., nope_start:], l1_k_c[..., nope_start:].transpose(1, 2))
+                        if need_logit_cast:
+                            l1_route_dots = l1_route_dots.float()
+                        l1_route_4d = l1_route_dots.view(h_kv, kv_groups * qs, num_cand, a1)
+                        blk_scores = (l1_route_4d + q_ng_r * l1_r_c.unsqueeze(1)).amax(dim=(1, 3))
+                    else:
+                        blk_scores = (l1_dots_4d + q_ng_r * l1_r_c.unsqueeze(1)).amax(dim=(1, 3))
+
+                    k_leaf = min(num_cand, cfg.router_open_leaf_blocks)
+                    top_local = torch.topk(blk_scores, k=k_leaf, dim=-1, sorted=False).indices
+                    if k_leaf < num_cand:
+                        leaf_mask = self._leaf_mask_buf[:, :num_cand]
+                        leaf_mask.zero_()
+                        leaf_mask.scatter_(1, top_local, True)
+                        l1_dots_4d.add_(l1_lw_c.unsqueeze(1))
+                        l1_dots_4d.masked_fill_(leaf_mask[:, None, :, None], float("-inf"))
+                        logits_parts.append(l1_dots)
+                        split_sizes.append(n_l1_atoms)
+                        v_parts.append(l1_v_c)
+                        read_entries += (num_cand - k_leaf) * a1
+
+                    leaf_ids = torch.gather(cand_l1_idx, 1, top_local)
+                    flat_leaf_idx = (self._head_l1_offsets + leaf_ids).reshape(-1)
+                    n_leaf_tokens = k_leaf * cfg.leaf_block_size
+                    leaf_kv = torch.index_select(
+                        self._leaf_kv.view(h_kv * cap_l1, cfg.leaf_block_size, 2 * d), 0, flat_leaf_idx
+                    ).view(h_kv, n_leaf_tokens, 2 * d)
+                    leaf_k_flat, leaf_v_flat = leaf_kv.split(d, dim=-1)
+                    leaf_dots = torch.bmm(q_mat, leaf_k_flat.transpose(1, 2))
+                    if need_logit_cast:
+                        leaf_dots = leaf_dots.float()
+                    logits_parts.append(leaf_dots)
+                    split_sizes.append(n_leaf_tokens)
+                    v_parts.append(leaf_v_flat)
+                    read_entries += n_leaf_tokens
+                else:
+                    l1_dots_4d.add_(l1_lw_c.unsqueeze(1))
+                    logits_parts.append(l1_dots)
+                    split_sizes.append(n_l1_atoms)
+                    v_parts.append(l1_v_c)
+                    read_entries += n_l1_atoms
+
+            cur_logits = torch.bmm(q_mat, k_cur[:, :qj, :].transpose(1, 2))
+            if need_logit_cast:
+                cur_logits = cur_logits.float()
+            c_mask = torch.ones((qs, qj), dtype=torch.bool, device=q.device)
+            c_mask[:, qi:] = torch.tril(torch.ones((qs, qs), dtype=torch.bool, device=q.device))
+            cur_logits.view(h_kv, kv_groups, qs, qj).masked_fill_(~c_mask, float("-inf"))
+            logits_parts.append(cur_logits)
+            split_sizes.append(qj)
+            v_parts.append(v_cur[:, :qj, :])
+
+            all_logits = logits_parts[0] if len(logits_parts) == 1 else torch.cat(logits_parts, dim=-1)
+            all_probs = F.softmax(all_logits, dim=-1)
+            if need_logit_cast:
+                all_probs = all_probs.to(bdt)
+            prob_parts = all_probs.split(split_sizes, dim=-1)
+
+            out_t = torch.bmm(prob_parts[0], v_parts[0])
+            for pi in range(1, len(prob_parts)):
+                out_t.baddbmm_(prob_parts[pi], v_parts[pi])
+            out_all[:, qi:qj, :].copy_(out_t.view(h_q, qs, d).to(q.dtype))
+            last_read = read_entries
+
+        self.last_read_entries = last_read
+        self.append(k_new, v_new)
+        return out_all
 
 
 # 後方互換エイリアス

@@ -4272,6 +4272,655 @@ extern "C" __global__ void moe_q3_sdot4_gate_up_silu_t2_dedup(
         }
     }
 }
+
+// =========================================================================
+// 37. Fused Q4_G32 -> BF16 Dequantization for Prefill (T > 4)
+//     Grid: ((total_u32 + 255) / 256, 1, 1), Block: (256, 1, 1)
+// =========================================================================
+struct __attribute__((aligned(16))) q4_u32x4 {
+    unsigned int a, b, c, d;
+};
+
+extern "C" __global__ void q4_g32_dequant_bf16(
+    const unsigned int* __restrict__ qw,   // [total_groups * 4] uint32
+    const half_t* __restrict__ sm,         // [total_groups * 2] fp16 (scale, min)
+    unsigned short* __restrict__ out_bf16, // [total_groups * 32] bf16
+    int total_u32
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_u32) return;
+
+    unsigned int u = qw[idx];
+    int g = idx >> 2;
+    float sc = (float)sm[g * 2];
+    float mn = (float)sm[g * 2 + 1];
+
+    unsigned int b0 = u & 0xFFu;
+    unsigned int b1 = (u >> 8) & 0xFFu;
+    unsigned int b2 = (u >> 16) & 0xFFu;
+    unsigned int b3 = (u >> 24) & 0xFFu;
+
+    unsigned short y0 = f32_to_bf16((float)(b0 & 0xFu) * sc + mn);
+    unsigned short y1 = f32_to_bf16((float)(b1 & 0xFu) * sc + mn);
+    unsigned short y2 = f32_to_bf16((float)(b2 & 0xFu) * sc + mn);
+    unsigned short y3 = f32_to_bf16((float)(b3 & 0xFu) * sc + mn);
+    unsigned short y4 = f32_to_bf16((float)(b0 >> 4) * sc + mn);
+    unsigned short y5 = f32_to_bf16((float)(b1 >> 4) * sc + mn);
+    unsigned short y6 = f32_to_bf16((float)(b2 >> 4) * sc + mn);
+    unsigned short y7 = f32_to_bf16((float)(b3 >> 4) * sc + mn);
+
+    q4_u32x4 vec;
+    vec.a = ((unsigned int)y0) | (((unsigned int)y1) << 16);
+    vec.b = ((unsigned int)y2) | (((unsigned int)y3) << 16);
+    vec.c = ((unsigned int)y4) | (((unsigned int)y5) << 16);
+    vec.d = ((unsigned int)y6) | (((unsigned int)y7) << 16);
+    *((q4_u32x4*)(out_bf16 + (unsigned long long)idx * 8)) = vec;
+}
+
+// =========================================================================
+// 38. Token-Grouped Q3_G128 MoE Prefill (Zero-Sync Tile Builder + GateUp + Down)
+// =========================================================================
+extern "C" __global__ void moe_q3_build_tiles(
+    const int* __restrict__ sorted_eids,
+    const int* __restrict__ sorted_cids,
+    int* __restrict__ tile_slot,
+    int* __restrict__ tile_m,
+    int* __restrict__ tile_cids,
+    int* __restrict__ n_tiles,
+    int C, int M_TILE
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int nt = 0;
+    int i = 0;
+    while (i < C) {
+        int eid = sorted_eids[i];
+        int j = 0;
+        while (j < M_TILE && (i + j) < C && sorted_eids[i + j] == eid) {
+            tile_cids[nt * M_TILE + j] = sorted_cids[i + j];
+            ++j;
+        }
+        tile_slot[nt] = eid;
+        tile_m[nt] = j;
+        ++nt;
+        i += j;
+    }
+    n_tiles[0] = nt;
+}
+
+extern "C" __global__ void moe_q3_sdot4_gate_up_silu_grouped(
+    const unsigned long long* __restrict__ qw_ptrs,
+    const unsigned long long* __restrict__ sm_ptrs,
+    const int* __restrict__ tile_slot,
+    const int* __restrict__ tile_m,
+    const int* __restrict__ tile_cids,
+    const int* __restrict__ n_tiles,
+    const unsigned short* __restrict__ x_bf16,
+    float* __restrict__ out_act,
+    int K, int H, int I, int ng_h, int M_TILE
+) {
+    int tidx = blockIdx.y;
+    if (tidx >= n_tiles[0]) return;
+
+    int m = tile_m[tidx];
+    int slot = tile_slot[tidx];
+    int h_words = H >> 2;
+
+    extern __shared__ unsigned char smem_raw[];
+    unsigned int* s_xq = (unsigned int*)smem_raw;
+    float* s_gsc = (float*)(smem_raw + M_TILE * H);
+    float* s_gsum = s_gsc + M_TILE * ng_h;
+
+    int g_tid = threadIdx.x >> 3;
+    int sub8 = threadIdx.x & 7;
+    int total_mg = m * ng_h;
+    for (int mg = g_tid; mg < total_mg; mg += 32) {
+        int j = mg / ng_h;
+        int g = mg - j * ng_h;
+        int cid = tile_cids[tidx * M_TILE + j];
+        int t = cid / K;
+        const unsigned short* x_row = x_bf16 + (unsigned long long)t * H;
+        int base = g * 128 + sub8 * 16;
+        float vals[16];
+        float lmax = 0.0f;
+        float lsum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            float v = bf16_to_f32(x_row[base + k]);
+            vals[k] = v;
+            lsum += v;
+            float av = v < 0.0f ? -v : v;
+            if (av > lmax) lmax = av;
+        }
+        #pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) {
+            float om = __shfl_xor(lmax, off, 8);
+            if (om > lmax) lmax = om;
+            lsum += __shfl_xor(lsum, off, 8);
+        }
+        float sc = (lmax > 1e-8f) ? (lmax / 127.0f) : 1.0f;
+        float inv_sc = 1.0f / sc;
+        if (sub8 == 0) {
+            s_gsc[mg] = sc;
+            s_gsum[mg] = lsum;
+        }
+        int qbase = j * h_words + g * 32 + sub8 * 4;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int q0 = (int)__builtin_rintf(vals[k * 4 + 0] * inv_sc);
+            int q1 = (int)__builtin_rintf(vals[k * 4 + 1] * inv_sc);
+            int q2 = (int)__builtin_rintf(vals[k * 4 + 2] * inv_sc);
+            int q3 = (int)__builtin_rintf(vals[k * 4 + 3] * inv_sc);
+            q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+            q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+            q2 = q2 < -127 ? -127 : (q2 > 127 ? 127 : q2);
+            q3 = q3 < -127 ? -127 : (q3 > 127 ? 127 : q3);
+            s_xq[qbase + k] = ((unsigned int)(q0 & 0xFF))
+                            | (((unsigned int)(q1 & 0xFF)) << 8)
+                            | (((unsigned int)(q2 & 0xFF)) << 16)
+                            | (((unsigned int)(q3 & 0xFF)) << 24);
+        }
+    }
+    __syncthreads();
+
+    int local_pair = threadIdx.x >> 4;
+    int lane16 = threadIdx.x & 15;
+    int ch = lane16 & 3;
+    int g0 = lane16 >> 2;
+    int row0 = blockIdx.x * 32 + local_pair * 2;
+    int row1 = row0 + 1;
+    if (row0 >= I) return;
+
+    const unsigned int* qw = (const unsigned int*)qw_ptrs[slot];
+    const half_t* sm = (const half_t*)sm_ptrs[slot];
+    int row_stride_w = ng_h * 12;
+    int row_stride_sm = ng_h * 2;
+    const unsigned int* qw_g0 = qw + (unsigned long long)row0 * row_stride_w;
+    const half_t* sm_g0 = sm + (unsigned long long)row0 * row_stride_sm;
+    const unsigned int* qw_u0 = qw + (unsigned long long)(row0 + I) * row_stride_w;
+    const half_t* sm_u0 = sm + (unsigned long long)(row0 + I) * row_stride_sm;
+    bool has_r1 = (row1 < I);
+    const unsigned int* qw_g1 = has_r1 ? (qw + (unsigned long long)row1 * row_stride_w) : qw_g0;
+    const half_t* sm_g1 = has_r1 ? (sm + (unsigned long long)row1 * row_stride_sm) : sm_g0;
+    const unsigned int* qw_u1 = has_r1 ? (qw + (unsigned long long)(row1 + I) * row_stride_w) : qw_u0;
+    const half_t* sm_u1 = has_r1 ? (sm + (unsigned long long)(row1 + I) * row_stride_sm) : sm_u0;
+
+    float ag0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float au0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float ag1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float au1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int g = g0; g < ng_h; g += 4) {
+        int woff = g * 12 + ch * 3;
+        unsigned int wg0_0 = qw_g0[woff], wg0_1 = qw_g0[woff + 1], wg0_2 = qw_g0[woff + 2];
+        unsigned int wu0_0 = qw_u0[woff], wu0_1 = qw_u0[woff + 1], wu0_2 = qw_u0[woff + 2];
+        float sg0_sc = (float)sm_g0[g * 2], sg0_mn = (float)sm_g0[g * 2 + 1];
+        float su0_sc = (float)sm_u0[g * 2], su0_mn = (float)sm_u0[g * 2 + 1];
+
+        unsigned int wg1_0 = 0, wg1_1 = 0, wg1_2 = 0, wu1_0 = 0, wu1_1 = 0, wu1_2 = 0;
+        float sg1_sc = 0.0f, sg1_mn = 0.0f, su1_sc = 0.0f, su1_mn = 0.0f;
+        if (has_r1) {
+            wg1_0 = qw_g1[woff]; wg1_1 = qw_g1[woff + 1]; wg1_2 = qw_g1[woff + 2];
+            wu1_0 = qw_u1[woff]; wu1_1 = qw_u1[woff + 1]; wu1_2 = qw_u1[woff + 2];
+            sg1_sc = (float)sm_g1[g * 2]; sg1_mn = (float)sm_g1[g * 2 + 1];
+            su1_sc = (float)sm_u1[g * 2]; su1_mn = (float)sm_u1[g * 2 + 1];
+        }
+
+        for (int j = 0; j < m; ++j) {
+            const unsigned int* xq8 = s_xq + j * h_words + g * 32 + ch * 8;
+            unsigned int xr[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) xr[k] = xq8[k];
+            int mg = j * ng_h + g;
+            float xsc = s_gsc[mg];
+            float xsum = (ch == 0) ? s_gsum[mg] : 0.0f;
+
+            ag0[j] = __fmaf_rn((float)dot32_q3_sdot4(wg0_0, wg0_1, wg0_2, xr), sg0_sc * xsc, ag0[j]);
+            ag0[j] = __fmaf_rn(sg0_mn, xsum, ag0[j]);
+            au0[j] = __fmaf_rn((float)dot32_q3_sdot4(wu0_0, wu0_1, wu0_2, xr), su0_sc * xsc, au0[j]);
+            au0[j] = __fmaf_rn(su0_mn, xsum, au0[j]);
+            if (has_r1) {
+                ag1[j] = __fmaf_rn((float)dot32_q3_sdot4(wg1_0, wg1_1, wg1_2, xr), sg1_sc * xsc, ag1[j]);
+                ag1[j] = __fmaf_rn(sg1_mn, xsum, ag1[j]);
+                au1[j] = __fmaf_rn((float)dot32_q3_sdot4(wu1_0, wu1_1, wu1_2, xr), su1_sc * xsc, au1[j]);
+                au1[j] = __fmaf_rn(su1_mn, xsum, au1[j]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (j >= m) break;
+        float vg0 = ag0[j], vu0 = au0[j], vg1 = ag1[j], vu1 = au1[j];
+        #pragma unroll
+        for (int off = 8; off >= 1; off >>= 1) {
+            vg0 += __shfl_down(vg0, off, 16); vu0 += __shfl_down(vu0, off, 16);
+            vg1 += __shfl_down(vg1, off, 16); vu1 += __shfl_down(vu1, off, 16);
+        }
+        if (lane16 == 0) {
+            int cid = tile_cids[tidx * M_TILE + j];
+            out_act[(unsigned long long)cid * I + row0] = (vg0 / (1.0f + __expf(-vg0))) * vu0;
+            if (has_r1) {
+                out_act[(unsigned long long)cid * I + row1] = (vg1 / (1.0f + __expf(-vg1))) * vu1;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void moe_q3_sdot4_down_grouped(
+    const unsigned long long* __restrict__ qw_ptrs,
+    const unsigned long long* __restrict__ sm_ptrs,
+    const int* __restrict__ tile_slot,
+    const int* __restrict__ tile_m,
+    const int* __restrict__ tile_cids,
+    const int* __restrict__ n_tiles,
+    const float* __restrict__ topk_weights,
+    const float* __restrict__ act_in,
+    float* __restrict__ pair_out_f32,
+    int H, int I, int ng_i, int M_TILE
+) {
+    int tidx = blockIdx.y;
+    if (tidx >= n_tiles[0]) return;
+
+    int m = tile_m[tidx];
+    int slot = tile_slot[tidx];
+    int i_words = I >> 2;
+
+    extern __shared__ unsigned char smem_raw[];
+    unsigned int* s_aq = (unsigned int*)smem_raw;
+    float* s_gsc = (float*)(smem_raw + M_TILE * I);
+    float* s_gsum = s_gsc + M_TILE * ng_i;
+
+    int kg_tid = threadIdx.x >> 5;
+    int sub32 = threadIdx.x & 31;
+    int total_jg = m * ng_i;
+    for (int jg = kg_tid; jg < total_jg; jg += 8) {
+        int j = jg / ng_i;
+        int g = jg - j * ng_i;
+        int cid = tile_cids[tidx * M_TILE + j];
+        const float* a_row = act_in + (unsigned long long)cid * I;
+        int base = g * 128 + sub32 * 4;
+        float v0 = a_row[base + 0], v1 = a_row[base + 1], v2 = a_row[base + 2], v3 = a_row[base + 3];
+        float lsum = v0 + v1 + v2 + v3;
+        float lmax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
+            lsum += __shfl_xor(lsum, off, 32);
+        }
+        float sc = (lmax > 1e-8f) ? (lmax / 127.0f) : 1.0f;
+        float inv_sc = 1.0f / sc;
+        if (sub32 == 0) {
+            s_gsc[jg] = sc;
+            s_gsum[jg] = lsum;
+        }
+        int q0 = (int)__builtin_rintf(v0 * inv_sc);
+        int q1 = (int)__builtin_rintf(v1 * inv_sc);
+        int q2 = (int)__builtin_rintf(v2 * inv_sc);
+        int q3 = (int)__builtin_rintf(v3 * inv_sc);
+        q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+        q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+        q2 = q2 < -127 ? -127 : (q2 > 127 ? 127 : q2);
+        q3 = q3 < -127 ? -127 : (q3 > 127 ? 127 : q3);
+        s_aq[jg * 32 + sub32] = ((unsigned int)(q0 & 0xFF))
+                              | (((unsigned int)(q1 & 0xFF)) << 8)
+                              | (((unsigned int)(q2 & 0xFF)) << 16)
+                              | (((unsigned int)(q3 & 0xFF)) << 24);
+    }
+    __syncthreads();
+
+    int local_q = threadIdx.x >> 4;
+    int lane16 = threadIdx.x & 15;
+    int ch = lane16 & 3;
+    int g0 = lane16 >> 2;
+    int h0 = blockIdx.x * 64 + local_q * 4;
+    if (h0 >= H) return;
+    int h1 = h0 + 1, h2 = h0 + 2, h3 = h0 + 3;
+
+    const unsigned int* qw_base = (const unsigned int*)qw_ptrs[slot];
+    const half_t* sm_base = (const half_t*)sm_ptrs[slot];
+    int row_stride_w = ng_i * 12;
+    int row_stride_sm = ng_i * 2;
+    const unsigned int* qw0 = qw_base + (unsigned long long)h0 * row_stride_w;
+    const half_t* sm0 = sm_base + (unsigned long long)h0 * row_stride_sm;
+    const unsigned int* qw1 = (h1 < H) ? (qw_base + (unsigned long long)h1 * row_stride_w) : qw0;
+    const half_t* sm1 = (h1 < H) ? (sm_base + (unsigned long long)h1 * row_stride_sm) : sm0;
+    const unsigned int* qw2 = (h2 < H) ? (qw_base + (unsigned long long)h2 * row_stride_w) : qw0;
+    const half_t* sm2 = (h2 < H) ? (sm_base + (unsigned long long)h2 * row_stride_sm) : sm0;
+    const unsigned int* qw3 = (h3 < H) ? (qw_base + (unsigned long long)h3 * row_stride_w) : qw0;
+    const half_t* sm3 = (h3 < H) ? (sm_base + (unsigned long long)h3 * row_stride_sm) : sm0;
+
+    float a0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float a1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float a2[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float a3[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int g = g0; g < ng_i; g += 4) {
+        int woff = g * 12 + ch * 3;
+        unsigned int w00 = qw0[woff], w01 = qw0[woff + 1], w02 = qw0[woff + 2];
+        unsigned int w10 = qw1[woff], w11 = qw1[woff + 1], w12 = qw1[woff + 2];
+        unsigned int w20 = qw2[woff], w21 = qw2[woff + 1], w22 = qw2[woff + 2];
+        unsigned int w30 = qw3[woff], w31 = qw3[woff + 1], w32 = qw3[woff + 2];
+        float s0s = (float)sm0[g * 2], s0m = (float)sm0[g * 2 + 1];
+        float s1s = (float)sm1[g * 2], s1m = (float)sm1[g * 2 + 1];
+        float s2s = (float)sm2[g * 2], s2m = (float)sm2[g * 2 + 1];
+        float s3s = (float)sm3[g * 2], s3m = (float)sm3[g * 2 + 1];
+
+        for (int j = 0; j < m; ++j) {
+            const unsigned int* aq8 = s_aq + j * i_words + g * 32 + ch * 8;
+            unsigned int ar[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) ar[k] = aq8[k];
+            int jg = j * ng_i + g;
+            float gsc = s_gsc[jg];
+            float gsum = (ch == 0) ? s_gsum[jg] : 0.0f;
+
+            a0[j] = __fmaf_rn((float)dot32_q3_sdot4(w00, w01, w02, ar), s0s * gsc, a0[j]);
+            a0[j] = __fmaf_rn(s0m, gsum, a0[j]);
+            a1[j] = __fmaf_rn((float)dot32_q3_sdot4(w10, w11, w12, ar), s1s * gsc, a1[j]);
+            a1[j] = __fmaf_rn(s1m, gsum, a1[j]);
+            a2[j] = __fmaf_rn((float)dot32_q3_sdot4(w20, w21, w22, ar), s2s * gsc, a2[j]);
+            a2[j] = __fmaf_rn(s2m, gsum, a2[j]);
+            a3[j] = __fmaf_rn((float)dot32_q3_sdot4(w30, w31, w32, ar), s3s * gsc, a3[j]);
+            a3[j] = __fmaf_rn(s3m, gsum, a3[j]);
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (j >= m) break;
+        float v0 = a0[j], v1 = a1[j], v2 = a2[j], v3 = a3[j];
+        #pragma unroll
+        for (int off = 8; off >= 1; off >>= 1) {
+            v0 += __shfl_down(v0, off, 16);
+            v1 += __shfl_down(v1, off, 16);
+            v2 += __shfl_down(v2, off, 16);
+            v3 += __shfl_down(v3, off, 16);
+        }
+        if (lane16 == 0) {
+            int cid = tile_cids[tidx * M_TILE + j];
+            float wk = topk_weights[cid];
+            float* dst = pair_out_f32 + (unsigned long long)cid * H;
+            dst[h0] = v0 * wk;
+            if (h1 < H) dst[h1] = v1 * wk;
+            if (h2 < H) dst[h2] = v2 * wk;
+            if (h3 < H) dst[h3] = v3 * wk;
+        }
+    }
+}
+
+// =========================================================================
+// 39. PHOTON Level-1 Leaf Block Routing Kernel (T=1, nkvh blocks x 256)
+// =========================================================================
+extern "C" __global__ void attn_photon_l1_leaf_route_t1(
+    const unsigned short* __restrict__ q_rot,        // [nqh, hd] bf16
+    const unsigned short* __restrict__ l1_kv,        // [nkvh, cap_l1, a1, 2*hd] bf16
+    const float* __restrict__ l1_meta,               // [nkvh, cap_l1, 2, a1] fp32
+    const unsigned char* __restrict__ open_g_mask,   // [nkvh, mask_stride] uint8 or NULL
+    unsigned char* __restrict__ open_leaf_mask,      // [nkvh, leaf_mask_stride] uint8
+    int kv_groups, int hd, int num_l1, int cap_l1, int a1,
+    int num_l2, int l2_group_blocks, int tail_l1_start, int k_leaf,
+    int mask_stride, int leaf_mask_stride, float scaling, float radius_gamma
+) {
+    int kv_h = blockIdx.x;
+    int d = threadIdx.x;
+    int wave = d >> 5;
+    int lane = d & 31;
+
+    __shared__ float s_w[8];
+    __shared__ int s_wi[8];
+    __shared__ float s_qng[16];
+    __shared__ int s_cand[512];
+    __shared__ float s_scores[512];
+    __shared__ int s_n_cand;
+
+    for (int b = d; b < num_l1; b += 256) {
+        open_leaf_mask[(unsigned long long)kv_h * leaf_mask_stride + b] = 0;
+    }
+    if (d == 0) s_n_cand = 0;
+    __syncthreads();
+
+    int nope_start = (hd > 64) ? 64 : 0;
+    bool in_nope = (d >= nope_start && d < hd);
+    float q_reg[16];
+    for (int g = 0; g < kv_groups; ++g) {
+        float qv = in_nope ? bf16_to_f32(q_rot[(kv_h * kv_groups + g) * hd + d]) : 0.0f;
+        q_reg[g] = qv * scaling;
+        float sq = qv * qv;
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) sq += __shfl_down(sq, off, 32);
+        if (lane == 0) s_w[wave] = sq;
+        __syncthreads();
+        if (d == 0) {
+            float tot = s_w[0] + s_w[1] + s_w[2] + s_w[3] + s_w[4] + s_w[5] + s_w[6] + s_w[7];
+            s_qng[g] = sqrtf(tot) * radius_gamma;
+        }
+        __syncthreads();
+    }
+
+    if (d == 0) {
+        int nc = 0;
+        if (num_l2 > 0 && open_g_mask != 0) {
+            for (int g2 = 0; g2 < num_l2; ++g2) {
+                if (open_g_mask[(unsigned long long)kv_h * mask_stride + g2]) {
+                    int b0 = g2 * l2_group_blocks;
+                    int b1 = b0 + l2_group_blocks;
+                    for (int b = b0; b < b1 && b < num_l1; ++b) {
+                        if (nc < 512) s_cand[nc++] = b;
+                    }
+                }
+            }
+        }
+        for (int b = tail_l1_start; b < num_l1; ++b) {
+            if (nc < 512) s_cand[nc++] = b;
+        }
+        s_n_cand = nc;
+    }
+    __syncthreads();
+    int n_cand = s_n_cand;
+
+    for (int ci = 0; ci < n_cand; ++ci) {
+        int b = s_cand[ci];
+        float best = -1e30f;
+        for (int a = 0; a < a1; ++a) {
+            unsigned long long kv_off = ((unsigned long long)(kv_h * cap_l1 + b) * a1 + a) * 2 * hd;
+            unsigned long long r_off = ((unsigned long long)(kv_h * cap_l1 + b) * 2 + 1) * a1 + a;
+            float kv = in_nope ? bf16_to_f32(l1_kv[kv_off + d]) : 0.0f;
+            float rv = l1_meta[r_off];
+            for (int g = 0; g < kv_groups; ++g) {
+                float p = (d < hd) ? (q_reg[g] * kv) : 0.0f;
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) p += __shfl_down(p, off, 32);
+                if (lane == 0) s_w[wave] = p;
+                __syncthreads();
+                if (d == 0) {
+                    float dot = s_w[0] + s_w[1] + s_w[2] + s_w[3] + s_w[4] + s_w[5] + s_w[6] + s_w[7];
+                    float sc = dot + s_qng[g] * rv;
+                    if (sc > best) best = sc;
+                }
+                __syncthreads();
+            }
+        }
+        if (d == 0) s_scores[ci] = best;
+        __syncthreads();
+    }
+
+    int k_eff = (k_leaf < n_cand) ? k_leaf : n_cand;
+    for (int k = 0; k < k_eff; ++k) {
+        float sv = (d < n_cand) ? s_scores[d] : -1e38f;
+        int si = d;
+        if (d + 256 < n_cand) {
+            float sv2 = s_scores[d + 256];
+            if (sv2 > sv) { sv = sv2; si = d + 256; }
+        }
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            float ov = __shfl_down(sv, off, 32);
+            int oi = __shfl_down(si, off, 32);
+            if (ov > sv || (ov == sv && oi < si)) { sv = ov; si = oi; }
+        }
+        if (lane == 0) { s_w[wave] = sv; s_wi[wave] = si; }
+        __syncthreads();
+        if (d == 0) {
+            float bv = s_w[0];
+            int bi = s_wi[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (s_w[w] > bv || (s_w[w] == bv && s_wi[w] < bi)) { bv = s_w[w]; bi = s_wi[w]; }
+            }
+            if (bi >= 0 && bi < n_cand) {
+                open_leaf_mask[(unsigned long long)kv_h * leaf_mask_stride + s_cand[bi]] = 1;
+                s_scores[bi] = -1e38f;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// =========================================================================
+// 40. Fused PHOTON GQA Decode with Selective Leaf Expansion (T=1)
+//     Grid: (nqh, 1, 1), Block: (256, 1, 1)
+// =========================================================================
+extern "C" __global__ void attn_photon_gqa_leaf_gate_t1(
+    const unsigned short* __restrict__ q_rot,          // [nqh, hd] bf16
+    const unsigned short* __restrict__ k_rot,          // [nkvh, hd] bf16
+    const unsigned short* __restrict__ qkv_buf,        // gate + v_new
+    unsigned short* __restrict__ exact_k,              // [nkvh, exact_cap, hd] bf16
+    unsigned short* __restrict__ exact_v,              // [nkvh, exact_cap, hd] bf16
+    float* __restrict__ exact_lw,                      // [exact_cap] fp32
+    const unsigned short* __restrict__ l1_kv,          // [nkvh, cap_l1, a1, 2*hd] bf16 or NULL
+    const float* __restrict__ l1_meta,                 // [nkvh, cap_l1, 2, a1] fp32 or NULL
+    const unsigned short* __restrict__ leaf_kv,        // [nkvh, cap_l1, lbs, 2*hd] bf16 or NULL
+    const unsigned short* __restrict__ l2_k,           // [nkvh, cap_l2, a2, hd] bf16 or NULL
+    const unsigned short* __restrict__ l2_v,           // [nkvh, cap_l2, a2, hd] bf16 or NULL
+    const float* __restrict__ l2_lw,                   // [nkvh, cap_l2, a2] fp32 or NULL
+    const unsigned char* __restrict__ open_g_mask,     // [nkvh, mask_stride] uint8 or NULL
+    const unsigned char* __restrict__ open_leaf_mask,  // [nkvh, leaf_mask_stride] uint8 or NULL
+    unsigned short* __restrict__ out_gated,            // [nqh, hd] bf16
+    int nqh, int nkvh, int hd, int exact_cap, int wpos,
+    int num_l1, int cap_l1, int a1, int num_l2, int cap_l2, int a2,
+    int l2_group_blocks, int tail_l1_start, int leaf_block_size,
+    int q_out, int k_out, int mask_stride, int leaf_mask_stride,
+    float scaling
+) {
+    int q_h = blockIdx.x;
+    int kv_groups = nqh / nkvh;
+    int kv_h = q_h / kv_groups;
+    int d = threadIdx.x;
+    int wave = d >> 5;
+    int lane = d & 31;
+
+    __shared__ float s_w[8];
+    __shared__ float s_dot;
+
+    float q_s = (d < hd) ? (bf16_to_f32(q_rot[q_h * hd + d]) * scaling) : 0.0f;
+    unsigned short kn_bf = 0, vn_bf = 0;
+    if (wpos >= 0 && d < hd) {
+        kn_bf = k_rot[kv_h * hd + d];
+        vn_bf = qkv_buf[q_out + k_out + kv_h * hd + d];
+        if ((q_h % kv_groups) == 0) {
+            unsigned long long eidx = ((unsigned long long)(kv_h * exact_cap + wpos) * hd + d);
+            exact_k[eidx] = kn_bf;
+            exact_v[eidx] = vn_bf;
+        }
+        if (q_h == 0 && d == 0) {
+            exact_lw[wpos] = 0.0f;
+        }
+    }
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    // 1. Exact (Sink + Recent ring)
+    for (int t = 0; t < exact_cap; ++t) {
+        if (t == wpos) {
+            photon_online_step(
+                q_s, (d < hd) ? bf16_to_f32(kn_bf) : 0.0f, (d < hd) ? bf16_to_f32(vn_bf) : 0.0f, 0.0f,
+                d, hd, wave, lane, s_w, s_dot, m, l, acc
+            );
+        } else {
+            float lw = exact_lw[t];
+            if (lw < -1e20f) continue;
+            unsigned long long eidx = ((unsigned long long)(kv_h * exact_cap + t) * hd + d);
+            float kval = (d < hd) ? bf16_to_f32(exact_k[eidx]) : 0.0f;
+            float vval = (d < hd) ? bf16_to_f32(exact_v[eidx]) : 0.0f;
+            photon_online_step(q_s, kval, vval, lw, d, hd, wave, lane, s_w, s_dot, m, l, acc);
+        }
+    }
+
+    // 2. Level 2 groups: closed -> attend L2 atoms; open -> attend L1 atoms or expanded Leaf tokens
+    if (num_l2 > 0) {
+        for (int g2 = 0; g2 < num_l2; ++g2) {
+            unsigned char is_open = open_g_mask[(unsigned long long)kv_h * mask_stride + g2];
+            if (!is_open) {
+                for (int a = 0; a < a2; ++a) {
+                    unsigned long long l2_base = (unsigned long long)(kv_h * cap_l2 + g2) * a2 + a;
+                    float lw = l2_lw[l2_base];
+                    float kval = (d < hd) ? bf16_to_f32(l2_k[l2_base * hd + d]) : 0.0f;
+                    float vval = (d < hd) ? bf16_to_f32(l2_v[l2_base * hd + d]) : 0.0f;
+                    photon_online_step(q_s, kval, vval, lw, d, hd, wave, lane, s_w, s_dot, m, l, acc);
+                }
+            } else {
+                int b_start = g2 * l2_group_blocks;
+                int b_end = b_start + l2_group_blocks;
+                for (int b = b_start; b < b_end; ++b) {
+                    unsigned char is_leaf = (open_leaf_mask != 0 && leaf_kv != 0)
+                        ? open_leaf_mask[(unsigned long long)kv_h * leaf_mask_stride + b]
+                        : 0;
+                    if (is_leaf) {
+                        for (int tl = 0; tl < leaf_block_size; ++tl) {
+                            unsigned long long lv_off = (((unsigned long long)(kv_h * cap_l1 + b) * leaf_block_size + tl) * 2 * hd);
+                            float kval = (d < hd) ? bf16_to_f32(leaf_kv[lv_off + d]) : 0.0f;
+                            float vval = (d < hd) ? bf16_to_f32(leaf_kv[lv_off + hd + d]) : 0.0f;
+                            photon_online_step(q_s, kval, vval, 0.0f, d, hd, wave, lane, s_w, s_dot, m, l, acc);
+                        }
+                    } else {
+                        for (int a = 0; a < a1; ++a) {
+                            unsigned long long kv_off = (((unsigned long long)(kv_h * cap_l1 + b) * a1 + a) * 2 * hd);
+                            unsigned long long meta_off = ((unsigned long long)(kv_h * cap_l1 + b) * 2) * a1 + a;
+                            float lw = l1_meta[meta_off];
+                            float kval = (d < hd) ? bf16_to_f32(l1_kv[kv_off + d]) : 0.0f;
+                            float vval = (d < hd) ? bf16_to_f32(l1_kv[kv_off + hd + d]) : 0.0f;
+                            photon_online_step(q_s, kval, vval, lw, d, hd, wave, lane, s_w, s_dot, m, l, acc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Tail L1 blocks (with selective Leaf expansion)
+    if (tail_l1_start < num_l1) {
+        for (int b = tail_l1_start; b < num_l1; ++b) {
+            unsigned char is_leaf = (open_leaf_mask != 0 && leaf_kv != 0)
+                ? open_leaf_mask[(unsigned long long)kv_h * leaf_mask_stride + b]
+                : 0;
+            if (is_leaf) {
+                for (int tl = 0; tl < leaf_block_size; ++tl) {
+                    unsigned long long lv_off = (((unsigned long long)(kv_h * cap_l1 + b) * leaf_block_size + tl) * 2 * hd);
+                    float kval = (d < hd) ? bf16_to_f32(leaf_kv[lv_off + d]) : 0.0f;
+                    float vval = (d < hd) ? bf16_to_f32(leaf_kv[lv_off + hd + d]) : 0.0f;
+                    photon_online_step(q_s, kval, vval, 0.0f, d, hd, wave, lane, s_w, s_dot, m, l, acc);
+                }
+            } else {
+                for (int a = 0; a < a1; ++a) {
+                    unsigned long long kv_off = (((unsigned long long)(kv_h * cap_l1 + b) * a1 + a) * 2 * hd);
+                    unsigned long long meta_off = ((unsigned long long)(kv_h * cap_l1 + b) * 2) * a1 + a;
+                    float lw = l1_meta[meta_off];
+                    float kval = (d < hd) ? bf16_to_f32(l1_kv[kv_off + d]) : 0.0f;
+                    float vval = (d < hd) ? bf16_to_f32(l1_kv[kv_off + hd + d]) : 0.0f;
+                    photon_online_step(q_s, kval, vval, lw, d, hd, wave, lane, s_w, s_dot, m, l, acc);
+                }
+            }
+        }
+    }
+
+    if (d < hd) {
+        float out_d = (l > 0.0f) ? (acc / l) : 0.0f;
+        float gate_d = bf16_to_f32(qkv_buf[q_h * 2 * hd + hd + d]);
+        out_gated[q_h * hd + d] = f32_to_bf16(out_d / (1.0f + __expf(-gate_d)));
+    }
+}
 """
 
 
@@ -4395,6 +5044,12 @@ class HipRuntime:
             "argmax_reduce_blocks",
             "moe_dedup_t2",
             "moe_q3_sdot4_gate_up_silu_t2_dedup",
+            "q4_g32_dequant_bf16",
+            "moe_q3_build_tiles",
+            "moe_q3_sdot4_gate_up_silu_grouped",
+            "moe_q3_sdot4_down_grouped",
+            "attn_photon_l1_leaf_route_t1",
+            "attn_photon_gqa_leaf_gate_t1",
         ]
         self._num_kernels = len(kernel_names)
 
@@ -4620,6 +5275,96 @@ class HipRuntime:
         smem2 = K * (I + ng_i * 8)
         self.hip.hipModuleLaunchKernel(
             self.funcs["moe_q3_sdot4_down_weighted_sum"], (H + 63) // 64, T, 1, 256, 1, 1, smem2, stream, args2, None
+        )
+
+    def launch_q4_dequant_bf16(
+        self,
+        qw: torch.Tensor,
+        sm: torch.Tensor,
+        out_bf16: torch.Tensor,
+    ) -> None:
+        total_u32 = qw.numel()
+        p0 = ctypes.c_void_p(qw.data_ptr())
+        p1 = ctypes.c_void_p(sm.data_ptr())
+        p2 = ctypes.c_void_p(out_bf16.data_ptr())
+        aN = ctypes.c_int(total_u32)
+        args = (ctypes.c_void_p * 4)(
+            ctypes.addressof(p0), ctypes.addressof(p1), ctypes.addressof(p2), ctypes.addressof(aN)
+        )
+        self.hip.hipModuleLaunchKernel(
+            self.funcs["q4_g32_dequant_bf16"], (total_u32 + 255) // 256, 1, 1, 256, 1, 1, 0, self._stream(), args, None
+        )
+
+    def launch_moe_q3_prefill_grouped(
+        self,
+        gu_qw_ptrs: torch.Tensor,
+        gu_sm_ptrs: torch.Tensor,
+        dn_qw_ptrs: torch.Tensor,
+        dn_sm_ptrs: torch.Tensor,
+        sorted_eids: torch.Tensor,
+        sorted_cids: torch.Tensor,
+        tile_slot: torch.Tensor,
+        tile_m: torch.Tensor,
+        tile_cids: torch.Tensor,
+        n_tiles: torch.Tensor,
+        topk_weights: torch.Tensor,
+        x_bf16: torch.Tensor,
+        act_buf: torch.Tensor,
+        pair_out_bf16: torch.Tensor,
+        T: int,
+        K: int,
+        H: int,
+        I: int,
+        max_tiles: int,
+        m_tile: int = 8,
+    ) -> None:
+        stream = self._stream()
+        C = T * K
+        ng_h = H // 128
+        ng_i = I // 128
+
+        pe = ctypes.c_void_p(sorted_eids.data_ptr())
+        pc = ctypes.c_void_p(sorted_cids.data_ptr())
+        ps = ctypes.c_void_p(tile_slot.data_ptr())
+        pm = ctypes.c_void_p(tile_m.data_ptr())
+        pi = ctypes.c_void_p(tile_cids.data_ptr())
+        pn = ctypes.c_void_p(n_tiles.data_ptr())
+        aC = ctypes.c_int(C)
+        aMT = ctypes.c_int(m_tile)
+        args0 = (ctypes.c_void_p * 8)(
+            ctypes.addressof(pe), ctypes.addressof(pc), ctypes.addressof(ps), ctypes.addressof(pm),
+            ctypes.addressof(pi), ctypes.addressof(pn), ctypes.addressof(aC), ctypes.addressof(aMT),
+        )
+        self.hip.hipModuleLaunchKernel(self.funcs["moe_q3_build_tiles"], 1, 1, 1, 1, 1, 1, 0, stream, args0, None)
+
+        g0 = ctypes.c_void_p(gu_qw_ptrs.data_ptr())
+        g1 = ctypes.c_void_p(gu_sm_ptrs.data_ptr())
+        px = ctypes.c_void_p(x_bf16.data_ptr())
+        pa = ctypes.c_void_p(act_buf.data_ptr())
+        aK, aH, aI, aNGh = ctypes.c_int(K), ctypes.c_int(H), ctypes.c_int(I), ctypes.c_int(ng_h)
+        args1 = (ctypes.c_void_p * 13)(
+            ctypes.addressof(g0), ctypes.addressof(g1), ctypes.addressof(ps), ctypes.addressof(pm),
+            ctypes.addressof(pi), ctypes.addressof(pn), ctypes.addressof(px), ctypes.addressof(pa),
+            ctypes.addressof(aK), ctypes.addressof(aH), ctypes.addressof(aI), ctypes.addressof(aNGh), ctypes.addressof(aMT),
+        )
+        smem1 = m_tile * (H + ng_h * 8)
+        self.hip.hipModuleLaunchKernel(
+            self.funcs["moe_q3_sdot4_gate_up_silu_grouped"], (I + 31) // 32, max_tiles, 1, 256, 1, 1, smem1, stream, args1, None
+        )
+
+        d0 = ctypes.c_void_p(dn_qw_ptrs.data_ptr())
+        d1 = ctypes.c_void_p(dn_sm_ptrs.data_ptr())
+        pw = ctypes.c_void_p(topk_weights.data_ptr())
+        po = ctypes.c_void_p(pair_out_bf16.data_ptr())
+        aNGi = ctypes.c_int(ng_i)
+        args2 = (ctypes.c_void_p * 13)(
+            ctypes.addressof(d0), ctypes.addressof(d1), ctypes.addressof(ps), ctypes.addressof(pm),
+            ctypes.addressof(pi), ctypes.addressof(pn), ctypes.addressof(pw), ctypes.addressof(pa), ctypes.addressof(po),
+            ctypes.addressof(aH), ctypes.addressof(aI), ctypes.addressof(aNGi), ctypes.addressof(aMT),
+        )
+        smem2 = m_tile * (I + ng_i * 8)
+        self.hip.hipModuleLaunchKernel(
+            self.funcs["moe_q3_sdot4_down_grouped"], (H + 63) // 64, max_tiles, 1, 256, 1, 1, smem2, stream, args2, None
         )
 
     def launch_int8_gemv(
@@ -5173,6 +5918,95 @@ class HipRuntime:
         )
         self.hip.hipModuleLaunchKernel(
             self.funcs["attn_photon_gqa_gate_t1"], nqh, 1, 1, 256, 1, 1, 0, self._stream(), args, None
+        )
+
+    def launch_attn_photon_l1_leaf_route_t1(
+        self,
+        q_rot: torch.Tensor,
+        l1_kv: torch.Tensor,
+        l1_meta: torch.Tensor,
+        open_g_mask: Optional[torch.Tensor],
+        open_leaf_mask: torch.Tensor,
+        nkvh: int, kv_groups: int, hd: int, num_l1: int, cap_l1: int, a1: int,
+        num_l2: int, l2_group_blocks: int, tail_l1_start: int, k_leaf: int,
+        scaling: float, radius_gamma: float,
+    ) -> None:
+        p0 = ctypes.c_void_p(q_rot.data_ptr())
+        p1 = ctypes.c_void_p(l1_kv.data_ptr())
+        p2 = ctypes.c_void_p(l1_meta.data_ptr())
+        p3 = ctypes.c_void_p(open_g_mask.data_ptr() if open_g_mask is not None else 0)
+        p4 = ctypes.c_void_p(open_leaf_mask.data_ptr())
+        mask_stride = int(open_g_mask.stride(0)) if open_g_mask is not None else 0
+        leaf_mask_stride = int(open_leaf_mask.stride(0))
+        aKV, aH, aN1, aC1, aA1 = ctypes.c_int(kv_groups), ctypes.c_int(hd), ctypes.c_int(num_l1), ctypes.c_int(cap_l1), ctypes.c_int(a1)
+        aN2, aGB, aTL, aKL = ctypes.c_int(num_l2), ctypes.c_int(l2_group_blocks), ctypes.c_int(tail_l1_start), ctypes.c_int(k_leaf)
+        aMS, aLMS = ctypes.c_int(mask_stride), ctypes.c_int(leaf_mask_stride)
+        aSc, aRg = ctypes.c_float(scaling), ctypes.c_float(radius_gamma)
+        args = (ctypes.c_void_p * 18)(
+            ctypes.addressof(p0), ctypes.addressof(p1), ctypes.addressof(p2), ctypes.addressof(p3), ctypes.addressof(p4),
+            ctypes.addressof(aKV), ctypes.addressof(aH), ctypes.addressof(aN1), ctypes.addressof(aC1), ctypes.addressof(aA1),
+            ctypes.addressof(aN2), ctypes.addressof(aGB), ctypes.addressof(aTL), ctypes.addressof(aKL),
+            ctypes.addressof(aMS), ctypes.addressof(aLMS), ctypes.addressof(aSc), ctypes.addressof(aRg),
+        )
+        self.hip.hipModuleLaunchKernel(
+            self.funcs["attn_photon_l1_leaf_route_t1"], nkvh, 1, 1, 256, 1, 1, 0, self._stream(), args, None
+        )
+
+    def launch_attn_photon_gqa_leaf_gate_t1(
+        self,
+        q_rot: torch.Tensor,
+        k_rot: torch.Tensor,
+        qkv_buf: torch.Tensor,
+        exact_k: torch.Tensor,
+        exact_v: torch.Tensor,
+        exact_lw: torch.Tensor,
+        l1_kv: Optional[torch.Tensor],
+        l1_meta: Optional[torch.Tensor],
+        leaf_kv: Optional[torch.Tensor],
+        l2_k: Optional[torch.Tensor],
+        l2_v: Optional[torch.Tensor],
+        l2_lw: Optional[torch.Tensor],
+        open_g_mask: Optional[torch.Tensor],
+        open_leaf_mask: Optional[torch.Tensor],
+        out_gated: torch.Tensor,
+        nqh: int, nkvh: int, hd: int, exact_cap: int, wpos: int,
+        num_l1: int, cap_l1: int, a1: int, num_l2: int, cap_l2: int, a2: int,
+        l2_group_blocks: int, tail_l1_start: int, leaf_block_size: int,
+        q_out: int, k_out: int, scaling: float,
+    ) -> None:
+        p0 = ctypes.c_void_p(q_rot.data_ptr())
+        p1 = ctypes.c_void_p(k_rot.data_ptr())
+        p2 = ctypes.c_void_p(qkv_buf.data_ptr())
+        p3 = ctypes.c_void_p(exact_k.data_ptr())
+        p4 = ctypes.c_void_p(exact_v.data_ptr())
+        p5 = ctypes.c_void_p(exact_lw.data_ptr())
+        p6 = ctypes.c_void_p(l1_kv.data_ptr() if l1_kv is not None else 0)
+        p7 = ctypes.c_void_p(l1_meta.data_ptr() if l1_meta is not None else 0)
+        p8 = ctypes.c_void_p(leaf_kv.data_ptr() if leaf_kv is not None else 0)
+        p9 = ctypes.c_void_p(l2_k.data_ptr() if l2_k is not None else 0)
+        p10 = ctypes.c_void_p(l2_v.data_ptr() if l2_v is not None else 0)
+        p11 = ctypes.c_void_p(l2_lw.data_ptr() if l2_lw is not None else 0)
+        p12 = ctypes.c_void_p(open_g_mask.data_ptr() if open_g_mask is not None else 0)
+        p13 = ctypes.c_void_p(open_leaf_mask.data_ptr() if open_leaf_mask is not None else 0)
+        p14 = ctypes.c_void_p(out_gated.data_ptr())
+        mask_stride = int(open_g_mask.stride(0)) if open_g_mask is not None else 0
+        leaf_mask_stride = int(open_leaf_mask.stride(0)) if open_leaf_mask is not None else 0
+        a0, a1_, a2_, a3_, a4_ = ctypes.c_int(nqh), ctypes.c_int(nkvh), ctypes.c_int(hd), ctypes.c_int(exact_cap), ctypes.c_int(wpos)
+        a5, a6, a7, a8, a9, a10 = ctypes.c_int(num_l1), ctypes.c_int(cap_l1), ctypes.c_int(a1), ctypes.c_int(num_l2), ctypes.c_int(cap_l2), ctypes.c_int(a2)
+        a11, a12, a13 = ctypes.c_int(l2_group_blocks), ctypes.c_int(tail_l1_start), ctypes.c_int(leaf_block_size)
+        a14, a15, a16, a17 = ctypes.c_int(q_out), ctypes.c_int(k_out), ctypes.c_int(mask_stride), ctypes.c_int(leaf_mask_stride)
+        aSc = ctypes.c_float(scaling)
+        args = (ctypes.c_void_p * 34)(
+            ctypes.addressof(p0), ctypes.addressof(p1), ctypes.addressof(p2), ctypes.addressof(p3), ctypes.addressof(p4), ctypes.addressof(p5),
+            ctypes.addressof(p6), ctypes.addressof(p7), ctypes.addressof(p8), ctypes.addressof(p9), ctypes.addressof(p10), ctypes.addressof(p11),
+            ctypes.addressof(p12), ctypes.addressof(p13), ctypes.addressof(p14),
+            ctypes.addressof(a0), ctypes.addressof(a1_), ctypes.addressof(a2_), ctypes.addressof(a3_), ctypes.addressof(a4_),
+            ctypes.addressof(a5), ctypes.addressof(a6), ctypes.addressof(a7), ctypes.addressof(a8), ctypes.addressof(a9), ctypes.addressof(a10),
+            ctypes.addressof(a11), ctypes.addressof(a12), ctypes.addressof(a13),
+            ctypes.addressof(a14), ctypes.addressof(a15), ctypes.addressof(a16), ctypes.addressof(a17), ctypes.addressof(aSc),
+        )
+        self.hip.hipModuleLaunchKernel(
+            self.funcs["attn_photon_gqa_leaf_gate_t1"], nqh, 1, 1, 256, 1, 1, 0, self._stream(), args, None
         )
 
     def launch_ple_gate_conv_add_t1(
@@ -5879,6 +6713,12 @@ class HipQ4Linear(nn.Module):
         return cls.from_weight_tensor(linear.weight, device=device, bias=linear.bias)
 
     def dequant_bf16(self) -> torch.Tensor:
+        if self.qw.device.type == "cuda":
+            hip = self._hip or HipRuntime.get()
+            if hip.available:
+                out = torch.empty((self.out_features, self.in_features), dtype=torch.bfloat16, device=self.qw.device)
+                hip.launch_q4_dequant_bf16(self.qw, self.sm, out)
+                return out
         wb = self.qw.view(torch.uint8).view(self.out_features, self.nc, 4, 4)
         q = torch.cat([(wb & 0x0F), (wb >> 4)], dim=-1).view(self.out_features, self.nc, 32).to(torch.float16)
         return (q * self.sm[..., 0:1] + self.sm[..., 1:2]).view(self.out_features, self.in_features).to(torch.bfloat16)
@@ -6453,6 +7293,7 @@ def pack_q3_g128_interleaved(w_3d: torch.Tensor, clip: float = 0.85) -> Tuple[to
 
 
 class HipQ3MoE(nn.Module):
+    _PREFILL_WS: Dict[Tuple[int, int, int], Tuple[torch.Tensor, ...]] = {}
     """
     全 256 エキスパート完全常駐 (VRAM または hipHostRegister Zero-Copy Host RAM) 専用の
     RDNA3 `sudot4` Q3_G128_ASYM MoE 層 (3.25 bpw = 1層 312 MiB / 40層 12.19 GiB)。
@@ -6553,9 +7394,8 @@ class HipQ3MoE(nn.Module):
         T = hidden_states.shape[0]
         top_k = top_k_index.shape[1]
         x_bf = hidden_states if (hidden_states.dtype == torch.bfloat16 and hidden_states.is_contiguous()) else hidden_states.to(torch.bfloat16).contiguous()
-        out = torch.empty((T, self.hidden_dim), dtype=torch.bfloat16, device=x_bf.device)
-
         if T <= 4:
+            out = torch.empty((T, self.hidden_dim), dtype=torch.bfloat16, device=x_bf.device)
             C = T * top_k
             if self._act_buf is None or self._act_buf.shape[0] < C or self._act_buf.device != x_bf.device:
                 self._act_buf = torch.empty((max(32, C), self.intermediate_dim), dtype=torch.float32, device=x_bf.device)
@@ -6568,7 +7408,43 @@ class HipQ3MoE(nn.Module):
             )
             return out if hidden_states.dtype == torch.bfloat16 else out.to(hidden_states.dtype)
 
-        # Prefill (T > 4): 4トークンずつ Q3 sudot4 カーネルで高速一括実行 (TTFT 20x 高速化!)
+        # Prefill (T >= 8): Token-Grouped Q3 sudot4 カーネルで重み読み込み最大 8x 削減 (ゼロ同期)
+        if T >= 8 and (self.hidden_dim & 127) == 0 and (self.intermediate_dim & 127) == 0:
+            C = T * top_k
+            m_tile = 8
+            max_tiles = min(C, self.num_experts + (C // m_tile) + 1)
+            dev_idx = x_bf.device.index if x_bf.device.index is not None else 0
+            ws_key = (dev_idx, self.hidden_dim, self.intermediate_dim)
+            ws = HipQ3MoE._PREFILL_WS.get(ws_key)
+            if ws is None or ws[0].shape[0] < max_tiles or ws[4].shape[0] < C:
+                alloc_tiles = max(max_tiles, 1024)
+                alloc_c = max(C, 2048)
+                ws = (
+                    torch.empty((alloc_tiles,), dtype=torch.int32, device=x_bf.device),
+                    torch.empty((alloc_tiles,), dtype=torch.int32, device=x_bf.device),
+                    torch.empty((alloc_tiles * m_tile,), dtype=torch.int32, device=x_bf.device),
+                    torch.empty((1,), dtype=torch.int32, device=x_bf.device),
+                    torch.empty((alloc_c, self.intermediate_dim), dtype=torch.float32, device=x_bf.device),
+                    torch.empty((alloc_c, self.hidden_dim), dtype=torch.float32, device=x_bf.device),
+                )
+                HipQ3MoE._PREFILL_WS[ws_key] = ws
+            tile_slot, tile_m, tile_cids, n_tiles, act_buf, pair_out = ws
+            sorted_eids, sorted_ord = torch.sort(top_k_index.reshape(-1))
+            sorted_eids_i32 = sorted_eids.to(torch.int32).contiguous()
+            sorted_cids_i32 = sorted_ord.to(torch.int32).contiguous()
+            w_f32 = top_k_weights.reshape(-1).float().contiguous()
+            self._hip.launch_moe_q3_prefill_grouped(
+                self._gu_qw_ptrs, self._gu_sm_ptrs, self._dn_qw_ptrs, self._dn_sm_ptrs,
+                sorted_eids_i32, sorted_cids_i32,
+                tile_slot, tile_m, tile_cids, n_tiles,
+                w_f32, x_bf, act_buf[:C], pair_out[:C],
+                T, top_k, self.hidden_dim, self.intermediate_dim, max_tiles, m_tile=m_tile,
+            )
+            out = pair_out[:C].view(T, top_k, self.hidden_dim).sum(dim=1)
+            return out.to(hidden_states.dtype) if hidden_states.dtype != torch.float32 else out
+
+        # Prefill fallback (4 < T < 8 等): 4トークンずつ Q3 sudot4 カーネルで実行
+        out = torch.empty((T, self.hidden_dim), dtype=torch.bfloat16, device=x_bf.device)
         C_max = 4 * top_k
         if self._act_buf is None or self._act_buf.shape[0] < C_max or self._act_buf.device != x_bf.device:
             self._act_buf = torch.empty((max(32, C_max), self.intermediate_dim), dtype=torch.float32, device=x_bf.device)
@@ -7123,6 +7999,50 @@ def convert_or_load_mtp_q3_resident(
     return rep
 
 
+def _hip_photon_can_use(pc: Any, hd: int) -> bool:
+    """HIP / C99 PHOTON アテンションディスパッチ可否判定（通常圧縮・Leaf展開両対応）。"""
+    if (
+        not pc.initialized
+        or pc.buf_dtype != torch.bfloat16
+        or not bool(getattr(pc.cfg, "use_nope_routing", True))
+        or pc.num_l2 > 256
+        or hd > 256
+    ):
+        return False
+    if pc.cfg.open_to_leaf and pc.num_l1 > 0:
+        if pc._leaf_kv is None or pc.num_l1 > 1024:
+            return False
+        n_l2 = pc.num_l2
+        k_op = max(1, min(n_l2, int(math.ceil(n_l2 * pc.cfg.router_open_l2_ratio)))) if n_l2 > 0 else 0
+        tail = max(0, pc.num_l1 - pc._l2_built_up_to) if pc.num_l1 > 0 else 0
+        n_cand = k_op * pc.cfg.l2_group_blocks + tail
+        if n_cand > 512:
+            return False
+    return True
+
+
+def _hip_photon_update_stats(pc: Any, k_open: int, tail_l1_start: int) -> None:
+    """HIP / C99 PHOTON 実行時の `last_read_entries` を更新する。"""
+    num_l1 = pc.num_l1
+    num_l2 = pc.num_l2
+    exact_entries = pc.sink_len + pc.recent_len
+    if num_l1 == 0:
+        pc.last_read_entries = exact_entries
+        return
+    closed_l2_entries = (num_l2 - k_open) * pc.cfg.l2_atoms if num_l2 > 0 else 0
+    open_l1_blocks = (k_open * pc.cfg.l2_group_blocks if num_l2 > 0 else 0) + (num_l1 - tail_l1_start)
+    if pc.cfg.open_to_leaf and pc.cfg.router_open_leaf_blocks > 0:
+        k_leaf_eff = min(open_l1_blocks, pc.cfg.router_open_leaf_blocks)
+        pc.last_read_entries = (
+            exact_entries
+            + closed_l2_entries
+            + (open_l1_blocks - k_leaf_eff) * pc.cfg.l1_atoms
+            + k_leaf_eff * pc.cfg.leaf_block_size
+        )
+    else:
+        pc.last_read_entries = exact_entries + closed_l2_entries + open_l1_blocks * pc.cfg.l1_atoms
+
+
 class C_Q4FuncTable(ctypes.Structure):
     _fields_ = [
         ("hc_group_rmsnorm", ctypes.c_uint64),
@@ -7161,6 +8081,8 @@ class C_Q4FuncTable(ctypes.Structure):
         ("res_moe_norm_multiT", ctypes.c_uint64),
         ("res_moe_t1", ctypes.c_uint64),
         ("res_moe_multiT", ctypes.c_uint64),
+        ("attn_l1_leaf_route_t1", ctypes.c_uint64),
+        ("attn_photon_gqa_leaf_t1", ctypes.c_uint64),
     ]
 
 
@@ -7180,6 +8102,7 @@ class C_Q4WorkspaceDesc(ctypes.Structure):
         ("k_rot", ctypes.c_uint64),
         ("attn_gated", ctypes.c_uint64),
         ("open_g_mask", ctypes.c_uint64),
+        ("open_leaf_mask", ctypes.c_uint64),
         ("router", ctypes.c_uint64),
         ("topk_i", ctypes.c_uint64),
         ("topk_w", ctypes.c_uint64),
@@ -7214,7 +8137,7 @@ class C_Q4WorkspaceDesc(ctypes.Structure):
         ("attn_nqh_hd", ctypes.c_int32),
         ("attn_k_rot_stride_elems", ctypes.c_int32),
         ("n_layers", ctypes.c_int32),
-        ("pad0", ctypes.c_int32),
+        ("open_leaf_mask_stride", ctypes.c_int32),
         ("f_eps", ctypes.c_float),
         ("f_inv_hc", ctypes.c_float),
     ]
@@ -7306,6 +8229,7 @@ class C_Q4AttnDynDesc(ctypes.Structure):
         ("l2_v", ctypes.c_uint64),
         ("l2_lw", ctypes.c_uint64),
         ("l2_r", ctypes.c_uint64),
+        ("leaf_kv", ctypes.c_uint64),
         ("wpos0", ctypes.c_int32),
         ("wpos1", ctypes.c_int32),
         ("exact_cap", ctypes.c_int32),
@@ -7318,6 +8242,10 @@ class C_Q4AttnDynDesc(ctypes.Structure):
         ("l2_group_blocks", ctypes.c_int32),
         ("tail_l1_start", ctypes.c_int32),
         ("k_open", ctypes.c_int32),
+        ("open_to_leaf", ctypes.c_int32),
+        ("k_leaf", ctypes.c_int32),
+        ("leaf_block_size", ctypes.c_int32),
+        ("pad1", ctypes.c_int32),
         ("radius_gamma", ctypes.c_float),
         ("pad0", ctypes.c_float),
     ]
@@ -7465,6 +8393,8 @@ class HipNativeDispatcher:
             res_moe_norm_multiT=_f("hc_residual_inject_moe_rmsnorm_multiT"),
             res_moe_t1=_f("hc_residual_inject_moe_bf16"),
             res_moe_multiT=_f("hc_residual_inject_moe_multiT"),
+            attn_l1_leaf_route_t1=_f("attn_photon_l1_leaf_route_t1"),
+            attn_photon_gqa_leaf_t1=_f("attn_photon_gqa_leaf_gate_t1"),
         )
 
         fn_w, _fdi_q4, fdi_a, fdi_b, f_d_out, _fup_q4, fup_a, fup_b, f_eps, f_inv = runner._final_hc
@@ -7488,6 +8418,7 @@ class HipNativeDispatcher:
             k_rot=runner.ws_k_rot_multi.data_ptr() if runner.ws_k_rot_multi is not None else 0,
             attn_gated=runner.ws_attn_gated_multi.data_ptr() if runner.ws_attn_gated_multi is not None else 0,
             open_g_mask=runner.ws_photon_open_g_mask.data_ptr() if runner.ws_photon_open_g_mask is not None else 0,
+            open_leaf_mask=runner.ws_photon_open_leaf_mask.data_ptr() if runner.ws_photon_open_leaf_mask is not None else 0,
             router=runner._ws_router_buf.data_ptr(),
             topk_i=runner._ws_topk_i_buf.data_ptr(),
             topk_w=runner._ws_topk_w_buf.data_ptr(),
@@ -7522,7 +8453,7 @@ class HipNativeDispatcher:
             attn_nqh_hd=_a_nqh * _a_hd,
             attn_k_rot_stride_elems=_a_nkvh * _a_hd,
             n_layers=len(runner._layers),
-            pad0=0,
+            open_leaf_mask_stride=(int(runner.ws_photon_open_leaf_mask.stride(0)) if runner.ws_photon_open_leaf_mask is not None else 0),
             f_eps=float(f_eps),
             f_inv_hc=float(f_inv),
         )
@@ -7681,13 +8612,7 @@ class HipNativeDispatcher:
             num_l2 = pc.num_l2
             k_open = max(1, min(num_l2, int(math.ceil(num_l2 * pc.cfg.router_open_l2_ratio)))) if num_l2 > 0 else 0
             tail_l1_start = pc._l2_built_up_to if num_l1 > 0 else 0
-            exact_entries = pc.sink_len + pc.recent_len
-            if num_l1 == 0:
-                pc.last_read_entries = exact_entries
-            else:
-                closed_l2_entries = (num_l2 - k_open) * pc.cfg.l2_atoms if num_l2 > 0 else 0
-                open_l1_blocks = (k_open * pc.cfg.l2_group_blocks if num_l2 > 0 else 0) + (num_l1 - tail_l1_start)
-                pc.last_read_entries = exact_entries + closed_l2_entries + open_l1_blocks * pc.cfg.l1_atoms
+            _hip_photon_update_stats(pc, k_open, tail_l1_start)
 
             ad.exact_k = pc._exact_k.data_ptr()
             ad.exact_v = pc._exact_v.data_ptr()
@@ -7702,6 +8627,12 @@ class HipNativeDispatcher:
             ad.l2_group_blocks = pc.cfg.l2_group_blocks
             ad.tail_l1_start = tail_l1_start
             ad.k_open = k_open
+            use_leaf = bool(pc.cfg.open_to_leaf and pc._leaf_kv is not None and pc.cfg.router_open_leaf_blocks > 0)
+            ad.open_to_leaf = 1 if use_leaf else 0
+            ad.k_leaf = int(pc.cfg.router_open_leaf_blocks) if use_leaf else 0
+            ad.leaf_block_size = int(pc.cfg.leaf_block_size)
+            ad.pad1 = 0
+            ad.leaf_kv = pc._leaf_kv.data_ptr() if (use_leaf and num_l1 > 0) else 0
             ad.radius_gamma = float(pc.cfg.router_radius_gamma)
             if num_l1 > 0:
                 ad.l1_kv = pc._l1_kv.data_ptr()
@@ -8108,8 +9039,10 @@ class HipFastT1Runner:
             self.ws_k_rot_multi = torch.empty((max_vt, _nkvh, _hd), dtype=bf, device=d)
             self.ws_attn_gated_multi = torch.empty((max_vt, _nqh * _hd), dtype=bf, device=d)
             self.ws_photon_open_g_mask = torch.empty((max(1, max_attn_nkvh), 256), dtype=torch.uint8, device=d)
+            self.ws_photon_open_leaf_mask = torch.empty((max(1, max_attn_nkvh), 1024), dtype=torch.uint8, device=d)
         else:
             self.ws_q_rot = self.ws_k_rot = self.ws_attn_gated = self.ws_photon_open_g_mask = None
+            self.ws_photon_open_leaf_mask = None
             self.ws_q_rot_multi = self.ws_k_rot_multi = self.ws_attn_gated_multi = None
 
         if max_ple_embed_dim > 0:
@@ -8281,6 +9214,74 @@ class HipFastT1Runner:
                 ng_ids.append((s_val % vsizes[hi]) + voffs[hi])
         return ple_conv_state, ng_ids
 
+    def _launch_photon_hip_step(
+        self,
+        pcache: Any,
+        q_t: torch.Tensor,
+        k_t: torch.Tensor,
+        qkv_row: torch.Tensor,
+        out_row: torch.Tensor,
+        wpos: int,
+        nqh: int,
+        nkvh: int,
+        head_dim: int,
+        q_out: int,
+        k_out: int,
+        scaling: float,
+    ) -> None:
+        """L2 ルーティング + 任意 L1 Leaf ルーティング + GQA Readout/Gate を HIP で実行する。"""
+        hip = self.hip
+        num_l1 = pcache.num_l1
+        num_l2 = pcache.num_l2
+        open_g_mask = None
+        k_open = 0
+        if num_l2 > 0:
+            k_open = max(1, min(num_l2, int(math.ceil(num_l2 * pcache.cfg.router_open_l2_ratio))))
+            open_g_mask = self.ws_photon_open_g_mask
+            hip.launch_attn_photon_l2_route_t1(
+                q_t, pcache._l2_k, pcache._l2_r, open_g_mask,
+                nkvh, nqh // nkvh, head_dim, num_l2, pcache._cap_l2, pcache.cfg.l2_atoms, k_open,
+                scaling, float(pcache.cfg.router_radius_gamma),
+            )
+        tail_l1_start = pcache._l2_built_up_to if num_l1 > 0 else 0
+        use_leaf = bool(pcache.cfg.open_to_leaf and pcache._leaf_kv is not None and pcache.cfg.router_open_leaf_blocks > 0)
+        if use_leaf and num_l1 > 0:
+            open_leaf_mask = self.ws_photon_open_leaf_mask
+            hip.launch_attn_photon_l1_leaf_route_t1(
+                q_t, pcache._l1_kv, pcache._l1_meta, open_g_mask, open_leaf_mask,
+                nkvh, nqh // nkvh, head_dim, num_l1, pcache._cap_l1, pcache.cfg.l1_atoms,
+                num_l2, pcache.cfg.l2_group_blocks, tail_l1_start, pcache.cfg.router_open_leaf_blocks,
+                scaling, float(pcache.cfg.router_radius_gamma),
+            )
+            hip.launch_attn_photon_gqa_leaf_gate_t1(
+                q_t, k_t, qkv_row,
+                pcache._exact_k, pcache._exact_v, pcache._exact_lw,
+                pcache._l1_kv, pcache._l1_meta, pcache._leaf_kv,
+                pcache._l2_k if num_l2 > 0 else None,
+                pcache._l2_v if num_l2 > 0 else None,
+                pcache._l2_lw if num_l2 > 0 else None,
+                open_g_mask, open_leaf_mask, out_row,
+                nqh, nkvh, head_dim, pcache.exact_cap, wpos,
+                num_l1, pcache._cap_l1, pcache.cfg.l1_atoms, num_l2, pcache._cap_l2, pcache.cfg.l2_atoms,
+                pcache.cfg.l2_group_blocks, tail_l1_start, pcache.cfg.leaf_block_size,
+                q_out, k_out, scaling,
+            )
+        else:
+            hip.launch_attn_photon_gqa_gate_t1(
+                q_t, k_t, qkv_row,
+                pcache._exact_k, pcache._exact_v, pcache._exact_lw,
+                pcache._l1_kv if num_l1 > 0 else None,
+                pcache._l1_meta if num_l1 > 0 else None,
+                pcache._l2_k if num_l2 > 0 else None,
+                pcache._l2_v if num_l2 > 0 else None,
+                pcache._l2_lw if num_l2 > 0 else None,
+                open_g_mask, out_row,
+                nqh, nkvh, head_dim, pcache.exact_cap, wpos,
+                num_l1, pcache._cap_l1, pcache.cfg.l1_atoms, num_l2, pcache._cap_l2, pcache.cfg.l2_atoms,
+                pcache.cfg.l2_group_blocks, tail_l1_start, q_out, k_out, scaling,
+            )
+        _hip_photon_update_stats(pcache, k_open, tail_l1_start)
+
     def _run_hc(self, h_in: torch.Tensor, hc_tuple: tuple, already_normed: bool = False) -> None:
         norm_w, di_q4, di_a, di_b, d_out, up_q4, up_a, up_b, eps, inv_hc = hc_tuple
         hip = self.hip
@@ -8381,13 +9382,8 @@ class HipFastT1Runner:
             and tok_id_int is not None
             and (self._ple_prefetch_fast is None or ple_pending is not None)
             and all(
-                pc.initialized
-                and pc.buf_dtype == torch.bfloat16
-                and not pc.cfg.open_to_leaf
-                and bool(getattr(pc.cfg, "use_nope_routing", True))
+                _hip_photon_can_use(pc, hd)
                 and pc._active_snapshot is None
-                and pc.num_l2 <= 256
-                and hd <= 256
                 and pc.sink_len == pc.cfg.sink_tokens
                 and (pc.recent_len + 1) < pc.recent_cap
                 for (pc, hd) in self._attn_pcaches
@@ -8495,15 +9491,7 @@ class HipFastT1Runner:
                     self.ws_attn_qkv, q_nw_p1, k_nw_p1, cos, sin, self.ws_q_rot, self.ws_k_rot,
                     nqh, nkvh, head_dim, self._rotary_dim, qk_eps,
                 )
-                if (
-                    pcache.initialized
-                    and pcache.buf_dtype == torch.bfloat16
-                    and not pcache.cfg.open_to_leaf
-                    and bool(getattr(pcache.cfg, "use_nope_routing", True))
-                    and pcache._active_snapshot is None
-                    and pcache.num_l2 <= 256
-                    and head_dim <= 256
-                ):
+                if _hip_photon_can_use(pcache, head_dim) and pcache._active_snapshot is None:
                     sink_t = pcache.cfg.sink_tokens
                     cap = pcache.recent_cap
                     if pcache.sink_len == sink_t and (pcache.recent_len + 1) < cap:
@@ -8515,39 +9503,10 @@ class HipFastT1Runner:
                         pcache.append(self.ws_k_rot, v_s)
                         wpos = -1
 
-                    num_l1 = pcache.num_l1
-                    num_l2 = pcache.num_l2
-                    open_g_mask = None
-                    k_open = 0
-                    if num_l2 > 0:
-                        k_open = max(1, min(num_l2, int(math.ceil(num_l2 * pcache.cfg.router_open_l2_ratio))))
-                        open_g_mask = self.ws_photon_open_g_mask
-                        hip.launch_attn_photon_l2_route_t1(
-                            self.ws_q_rot, pcache._l2_k, pcache._l2_r, open_g_mask,
-                            nkvh, nqh // nkvh, head_dim, num_l2, pcache._cap_l2, pcache.cfg.l2_atoms, k_open,
-                            scaling, float(pcache.cfg.router_radius_gamma),
-                        )
-                    tail_l1_start = pcache._l2_built_up_to if num_l1 > 0 else 0
-                    hip.launch_attn_photon_gqa_gate_t1(
-                        self.ws_q_rot, self.ws_k_rot, self.ws_attn_qkv,
-                        pcache._exact_k, pcache._exact_v, pcache._exact_lw,
-                        pcache._l1_kv if num_l1 > 0 else None,
-                        pcache._l1_meta if num_l1 > 0 else None,
-                        pcache._l2_k if num_l2 > 0 else None,
-                        pcache._l2_v if num_l2 > 0 else None,
-                        pcache._l2_lw if num_l2 > 0 else None,
-                        open_g_mask, self.ws_attn_gated,
-                        nqh, nkvh, head_dim, pcache.exact_cap, wpos,
-                        num_l1, pcache._cap_l1, pcache.cfg.l1_atoms, num_l2, pcache._cap_l2, pcache.cfg.l2_atoms,
-                        pcache.cfg.l2_group_blocks, tail_l1_start, q_out, k_out, scaling,
+                    self._launch_photon_hip_step(
+                        pcache, self.ws_q_rot, self.ws_k_rot, self.ws_attn_qkv, self.ws_attn_gated,
+                        wpos, nqh, nkvh, head_dim, q_out, k_out, scaling,
                     )
-                    exact_entries = pcache.sink_len + pcache.recent_len
-                    if num_l1 == 0:
-                        pcache.last_read_entries = exact_entries
-                    else:
-                        closed_l2_entries = (num_l2 - k_open) * pcache.cfg.l2_atoms if num_l2 > 0 else 0
-                        open_l1_blocks = (k_open * pcache.cfg.l2_group_blocks if num_l2 > 0 else 0) + (num_l1 - tail_l1_start)
-                        pcache.last_read_entries = exact_entries + closed_l2_entries + open_l1_blocks * pcache.cfg.l1_atoms
                 else:
                     v_s = self.ws_attn_qkv[0, q_out + k_out :].view(nkvh, 1, head_dim)
                     pcache.append(self.ws_k_rot, v_s)
@@ -8847,12 +9806,7 @@ class HipFastT1Runner:
             and past_cache is not None
             and (self._ple_prefetch_fast is None or ple_pending is not None)
             and all(
-                pc.initialized
-                and pc.buf_dtype == torch.bfloat16
-                and not pc.cfg.open_to_leaf
-                and bool(getattr(pc.cfg, "use_nope_routing", True))
-                and pc.num_l2 <= 256
-                and hd <= 256
+                _hip_photon_can_use(pc, hd)
                 and pc.sink_len == pc.cfg.sink_tokens
                 and (pc.recent_len + T) < pc.recent_cap
                 for (pc, hd) in self._attn_pcaches
@@ -9003,15 +9957,7 @@ class HipFastT1Runner:
                         T, nqh, nkvh, head_dim, self._rotary_dim, qk_eps,
                     )
 
-                can_hip_photon = (
-                    pcache.initialized
-                    and pcache.buf_dtype == torch.bfloat16
-                    and not pcache.cfg.open_to_leaf
-                    and bool(getattr(pcache.cfg, "use_nope_routing", True))
-                    and pcache.num_l2 <= 256
-                    and head_dim <= 256
-                )
-                if can_hip_photon:
+                if _hip_photon_can_use(pcache, head_dim):
                     sink_t = pcache.cfg.sink_tokens
                     cap = pcache.recent_cap
                     no_flush_all = (pcache.sink_len == sink_t and (pcache.recent_len + T) < cap)
@@ -9026,39 +9972,10 @@ class HipFastT1Runner:
                             v_s = attn_qkv_v[ti, q_out + k_out :].view(nkvh, 1, head_dim)
                             pcache.append(k_t.unsqueeze(1), v_s)
                             wpos = -1
-                        num_l1 = pcache.num_l1
-                        num_l2 = pcache.num_l2
-                        open_g_mask = None
-                        k_open = 0
-                        if num_l2 > 0:
-                            k_open = max(1, min(num_l2, int(math.ceil(num_l2 * pcache.cfg.router_open_l2_ratio))))
-                            open_g_mask = self.ws_photon_open_g_mask
-                            hip.launch_attn_photon_l2_route_t1(
-                                q_t, pcache._l2_k, pcache._l2_r, open_g_mask,
-                                nkvh, nqh // nkvh, head_dim, num_l2, pcache._cap_l2, pcache.cfg.l2_atoms, k_open,
-                                scaling, float(pcache.cfg.router_radius_gamma),
-                            )
-                        tail_l1_start = pcache._l2_built_up_to if num_l1 > 0 else 0
-                        hip.launch_attn_photon_gqa_gate_t1(
-                            q_t, k_t, attn_qkv_v[ti : ti + 1],
-                            pcache._exact_k, pcache._exact_v, pcache._exact_lw,
-                            pcache._l1_kv if num_l1 > 0 else None,
-                            pcache._l1_meta if num_l1 > 0 else None,
-                            pcache._l2_k if num_l2 > 0 else None,
-                            pcache._l2_v if num_l2 > 0 else None,
-                            pcache._l2_lw if num_l2 > 0 else None,
-                            open_g_mask, attn_gated_v[ti : ti + 1],
-                            nqh, nkvh, head_dim, pcache.exact_cap, wpos,
-                            num_l1, pcache._cap_l1, pcache.cfg.l1_atoms, num_l2, pcache._cap_l2, pcache.cfg.l2_atoms,
-                            pcache.cfg.l2_group_blocks, tail_l1_start, q_out, k_out, scaling,
+                        self._launch_photon_hip_step(
+                            pcache, q_t, k_t, attn_qkv_v[ti : ti + 1], attn_gated_v[ti : ti + 1],
+                            wpos, nqh, nkvh, head_dim, q_out, k_out, scaling,
                         )
-                        exact_entries = pcache.sink_len + pcache.recent_len
-                        if num_l1 == 0:
-                            pcache.last_read_entries = exact_entries
-                        else:
-                            closed_l2_entries = (num_l2 - k_open) * pcache.cfg.l2_atoms if num_l2 > 0 else 0
-                            open_l1_blocks = (k_open * pcache.cfg.l2_group_blocks if num_l2 > 0 else 0) + (num_l1 - tail_l1_start)
-                            pcache.last_read_entries = exact_entries + closed_l2_entries + open_l1_blocks * pcache.cfg.l1_atoms
                 else:
                     for ti in range(T):
                         q_t = self.ws_q_rot_multi[ti].unsqueeze(1)
@@ -10182,6 +11099,71 @@ def _self_test_all_kernels() -> None:
     assert max_ph_err < 0.04, f"attn_photon_gqa failed: max_err={max_ph_err}"
     print(f"  [attn_photon_40st] max_err={max_ph_err:.5f} (Exact & L2->L1->Exact+Flush)")
 
+    # 10b. Fused PHOTON GQA Decode with Selective Leaf Expansion (open_to_leaf=True)
+    pc_leaf_cfg = eng.Qwen4PhotonConfig(router_open_leaf_blocks=4, open_to_leaf=True)
+    leaf_mask = torch.empty((nkvh_a, 1024), dtype=torch.uint8, device=dev)
+    max_leaf_err = 0.0
+    for init_len in (24, 240):
+        pc_hip_l = eng.VectorizedQwen4HopfieldCache(pc_leaf_cfg, beta=0.0625)
+        pc_ref_l = eng.VectorizedQwen4HopfieldCache(pc_leaf_cfg, beta=0.0625)
+        k_init = torch.randn((nkvh_a, init_len, hd_a), dtype=torch.bfloat16, device=dev) * 0.2
+        v_init = torch.randn((nkvh_a, init_len, hd_a), dtype=torch.bfloat16, device=dev) * 0.2
+        pc_hip_l.append(k_init, v_init)
+        pc_ref_l.append(k_init, v_init)
+        for _ in range(20):
+            qkv_t = torch.randn((1, nqh_a * 2 * hd_a + 2 * nkvh_a * hd_a), dtype=torch.bfloat16, device=dev) * 0.3
+            q_r = torch.randn((nqh_a, 1, hd_a), dtype=torch.bfloat16, device=dev) * 0.2
+            k_r = torch.randn((nkvh_a, 1, hd_a), dtype=torch.bfloat16, device=dev) * 0.2
+            out_g_hip = torch.empty((1, nqh_a * hd_a), dtype=torch.bfloat16, device=dev)
+            v_new = qkv_t[0, nqh_a * 2 * hd_a + nkvh_a * hd_a :].view(nkvh_a, 1, hd_a)
+
+            sink_t, cap = pc_hip_l.cfg.sink_tokens, pc_hip_l.recent_cap
+            if pc_hip_l.sink_len == sink_t and (pc_hip_l.recent_len + 1) < cap:
+                wpos = sink_t + ((pc_hip_l.recent_head + pc_hip_l.recent_len) % cap)
+                pc_hip_l.total_tokens_seen += 1
+                pc_hip_l.recent_len += 1
+            else:
+                pc_hip_l.append(k_r, v_new)
+                wpos = -1
+
+            k_op = max(1, min(pc_hip_l.num_l2, int(math.ceil(pc_hip_l.num_l2 * pc_hip_l.cfg.router_open_l2_ratio)))) if pc_hip_l.num_l2 > 0 else 0
+            if pc_hip_l.num_l2 > 0:
+                hip.launch_attn_photon_l2_route_t1(
+                    q_r, pc_hip_l._l2_k, pc_hip_l._l2_r, open_mask,
+                    nkvh_a, nqh_a // nkvh_a, hd_a, pc_hip_l.num_l2, pc_hip_l._cap_l2, pc_hip_l.cfg.l2_atoms, k_op,
+                    0.0625, float(pc_hip_l.cfg.router_radius_gamma),
+                )
+            tail_l1 = pc_hip_l._l2_built_up_to if pc_hip_l.num_l1 > 0 else 0
+            if pc_hip_l.num_l1 > 0:
+                hip.launch_attn_photon_l1_leaf_route_t1(
+                    q_r, pc_hip_l._l1_kv, pc_hip_l._l1_meta, open_mask if pc_hip_l.num_l2 > 0 else None, leaf_mask,
+                    nkvh_a, nqh_a // nkvh_a, hd_a, pc_hip_l.num_l1, pc_hip_l._cap_l1, pc_hip_l.cfg.l1_atoms,
+                    pc_hip_l.num_l2, pc_hip_l.cfg.l2_group_blocks, tail_l1, pc_hip_l.cfg.router_open_leaf_blocks,
+                    0.0625, float(pc_hip_l.cfg.router_radius_gamma),
+                )
+            hip.launch_attn_photon_gqa_leaf_gate_t1(
+                q_r, k_r, qkv_t, pc_hip_l._exact_k, pc_hip_l._exact_v, pc_hip_l._exact_lw,
+                pc_hip_l._l1_kv if pc_hip_l.num_l1 > 0 else None,
+                pc_hip_l._l1_meta if pc_hip_l.num_l1 > 0 else None,
+                pc_hip_l._leaf_kv if pc_hip_l.num_l1 > 0 else None,
+                pc_hip_l._l2_k if pc_hip_l.num_l2 > 0 else None,
+                pc_hip_l._l2_v if pc_hip_l.num_l2 > 0 else None,
+                pc_hip_l._l2_lw if pc_hip_l.num_l2 > 0 else None,
+                open_mask if pc_hip_l.num_l2 > 0 else None,
+                leaf_mask if pc_hip_l.num_l1 > 0 else None,
+                out_g_hip, nqh_a, nkvh_a, hd_a, pc_hip_l.exact_cap, wpos,
+                pc_hip_l.num_l1, pc_hip_l._cap_l1, pc_hip_l.cfg.l1_atoms, pc_hip_l.num_l2, pc_hip_l._cap_l2, pc_hip_l.cfg.l2_atoms,
+                pc_hip_l.cfg.l2_group_blocks, tail_l1, pc_hip_l.cfg.leaf_block_size,
+                nqh_a * 2 * hd_a, nkvh_a * hd_a, 0.0625,
+            )
+            pc_ref_l.append(k_r, v_new)
+            out_h_ref = pc_ref_l.top_down_readout(q_r, scaling=0.0625)
+            out_g_ref = torch.empty_like(out_g_hip)
+            hip.launch_attn_out_sigmoid_gate_t1(out_h_ref, qkv_t, out_g_ref, nqh_a, hd_a)
+            max_leaf_err = max(max_leaf_err, (out_g_hip.float() - out_g_ref.float()).abs().max().item())
+    assert max_leaf_err < 0.04, f"attn_photon_leaf failed: max_err={max_leaf_err}"
+    print(f"  [attn_photon_leaf] max_err={max_leaf_err:.5f} (Leaf route+expand+Flush)")
+
     # 11. Stage 3 T=2/T=3 Kernels Parity & Latency Benchmark
     print("  --- Stage 3 Multi-T Parity & Speed ---")
     # 11a. q4_g32_gemv_t2_v1 & t2_v2 vs T=1 (strict bit-exact __fmaf_rn parity)
@@ -10245,6 +11227,33 @@ def _self_test_all_kernels() -> None:
     moe_cos = F.cosine_similarity(out_m2.float().flatten(), ref_m.flatten(), dim=0).item()
     assert moe_par_err == 0.0 and moe_cos > 0.997, f"moe_q3 failed: par={moe_par_err}, cos={moe_cos}"
     print(f"  [moe_q3 T=1/2]     vs T=1 max_err={moe_par_err:.5f}, deq_cos={moe_cos:.5f}")
+
+    # 11a3. q4_g32_dequant_bf16 & moe_q3_prefill_grouped parity + speed
+    q4_deq_test = HipQ4Linear.from_weight_tensor(torch.randn((8192, 2048), dtype=torch.bfloat16, device=dev) * 0.05, dev)
+    wb_ref = q4_deq_test.qw.view(torch.uint8).view(q4_deq_test.out_features, q4_deq_test.nc, 4, 4)
+    q_ref = torch.cat([(wb_ref & 0x0F), (wb_ref >> 4)], dim=-1).view(q4_deq_test.out_features, q4_deq_test.nc, 32).to(torch.float16)
+    deq_ref = (q_ref * q4_deq_test.sm[..., 0:1] + q4_deq_test.sm[..., 1:2]).view(q4_deq_test.out_features, q4_deq_test.in_features).to(torch.bfloat16)
+    deq_hip = q4_deq_test.dequant_bf16()
+    deq_err = (deq_ref.float() - deq_hip.float()).abs().max().item()
+    assert deq_err <= 0.03125, f"q4_g32_dequant_bf16 mismatch: err={deq_err}"
+    print(f"  [q4_dequant_bf16]  max_err={deq_err:.5f}")
+
+    x_g = torch.randn((64, h_m), dtype=torch.bfloat16, device=dev)
+    idx_g = torch.randint(0, e_m, (64, k_m), device=dev)
+    w_g = torch.softmax(torch.randn((64, k_m), device=dev), dim=-1)
+    out_g_new = q3_m(x_g, idx_g, w_g)
+    out_g_ref = torch.empty((64, h_m), dtype=torch.bfloat16, device=dev)
+    act_g_ref = torch.empty((4 * k_m, i_m), dtype=torch.float32, device=dev)
+    for s0 in range(0, 64, 4):
+        hip.launch_moe_q3(
+            q3_m._gu_qw_ptrs, q3_m._gu_sm_ptrs, q3_m._dn_qw_ptrs, q3_m._dn_sm_ptrs,
+            idx_g[s0:s0+4].reshape(-1).to(torch.int32).contiguous(), w_g[s0:s0+4].reshape(-1).float().contiguous(),
+            x_g[s0:s0+4], act_g_ref, out_g_ref[s0:s0+4], 4, k_m, h_m, i_m,
+        )
+    moe_grp_err = (out_g_new.float() - out_g_ref.float()).abs().max().item()
+    moe_grp_cos = F.cosine_similarity(out_g_new.float().flatten(), out_g_ref.float().flatten(), dim=0).item()
+    assert moe_grp_err <= 0.03125 and moe_grp_cos > 0.9999, f"moe_q3_grouped failed: err={moe_grp_err}, cos={moe_grp_cos}"
+    print(f"  [moe_q3_grouped]   max_err={moe_grp_err:.5f}, cos={moe_grp_cos:.6f}")
 
     # 11b. hc_q4_down_silu_inj_t2, hc_q4_up_sigmoid_mix_t2, q4_sdot4_gate_up_silu_t2 vs T=1
     x_hc2 = torch.randn((2, hc_c * H), dtype=torch.bfloat16, device=dev)
@@ -10576,7 +11585,7 @@ def _self_test_all_kernels() -> None:
     q4_se_dn = HipQ4Linear.from_weight_tensor(torch.randn((2048, 512), dtype=torch.bfloat16, device=dev) * 0.02, device=dev)
     q4_fhc_di = HipQ4Linear.from_weight_tensor(torch.randn((d_out_t, 8192), dtype=torch.bfloat16, device=dev) * 0.02, device=dev)
     i8_router = HipInt8Linear.from_weight_tensor(torch.randn((n_exp_t + 1, 2048), dtype=torch.bfloat16, device=dev) * 0.02, device=dev)
-    nw_t = torch.ones((H_t,), dtype=torch.bfloat16, device=dev)
+    nw_t = torch.ones((hc_c_t * H_t,), dtype=torch.bfloat16, device=dev)
     qn_t = torch.ones((256,), dtype=torch.float32, device=dev)
     cos_t = torch.randn((2, 64), dtype=torch.bfloat16, device=dev)
     sin_t = torch.randn((2, 64), dtype=torch.bfloat16, device=dev)
@@ -10633,12 +11642,15 @@ def _self_test_all_kernels() -> None:
         res_moe_norm_multiT=int(hip.funcs["hc_residual_inject_moe_rmsnorm_multiT"].value),
         res_moe_t1=int(hip.funcs["hc_residual_inject_moe_bf16"].value),
         res_moe_multiT=int(hip.funcs["hc_residual_inject_moe_multiT"].value),
+        attn_l1_leaf_route_t1=int(hip.funcs["attn_photon_l1_leaf_route_t1"].value),
+        attn_photon_gqa_leaf_t1=int(hip.funcs["attn_photon_gqa_leaf_gate_t1"].value),
     )
+    leaf_mask_b = torch.empty((2, 1024), dtype=torch.uint8, device=dev)
     ws_d = C_Q4WorkspaceDesc(
         h0=h0_b.data_ptr(), h1=h1_b.data_ptr(), hc_norm=hc_n_b.data_ptr(), hc_da=hc_da_b.data_ptr(),
         hc_inj=hc_inj_b.data_ptr(), hc_mix=hc_mix_b.data_ptr(), gdn_in=gdn_in_b.data_ptr(), gdn_core=gdn_core_b.data_ptr(),
         blk_out=blk_out_b.data_ptr(), attn_qkv=attn_qkv_b.data_ptr(), q_rot=q_rot_b.data_ptr(), k_rot=k_rot_b.data_ptr(),
-        attn_gated=attn_gated_b.data_ptr(), open_g_mask=mask_b.data_ptr(), router=router_b.data_ptr(),
+        attn_gated=attn_gated_b.data_ptr(), open_g_mask=mask_b.data_ptr(), open_leaf_mask=leaf_mask_b.data_ptr(), router=router_b.data_ptr(),
         topk_i=topk_i_b.data_ptr(), topk_w=topk_w_b.data_ptr(), se_gate=se_gate_b.data_ptr(),
         se_act=se_act_b.data_ptr(), se_out=se_out_b.data_ptr(), moe_act=moe_act_b.data_ptr(), moe_out=moe_out_b.data_ptr(),
         pq_qx=pq_qx.data_ptr(), pq_csc=pq_csc.data_ptr(), pq_csum=pq_csum.data_ptr(),
@@ -10647,7 +11659,7 @@ def _self_test_all_kernels() -> None:
         fhc_up_qw=q4_hc_up.qw.data_ptr(), fhc_up_sm=q4_hc_up.sm.data_ptr(), lm_qw=q4_gin_b.qw.data_ptr(), lm_sm=q4_gin_b.sm.data_ptr(),
         H=H_t, hc_c=hc_c_t, f_d_out=d_out_t, lm_vocab=vocab_t, rotary_dim=64,
         open_g_mask_stride=256, gdn_in_stride=12352, attn_qkv_stride=9216, attn_nqh_hd=4096, attn_k_rot_stride_elems=512,
-        n_layers=n_c_layers, pad0=0, f_eps=1e-6, f_inv_hc=0.25,
+        n_layers=n_c_layers, open_leaf_mask_stride=1024, f_eps=1e-6, f_inv_hc=0.25,
     )
     l_arr = (C_Q4LayerDesc * n_c_layers)()
     for li_t in range(n_c_layers):
@@ -10683,9 +11695,28 @@ def _self_test_all_kernels() -> None:
             ld_t.attn_scaling = 0.0625; ld_t.attn_q_nw = qn_t.data_ptr(); ld_t.attn_k_nw = qn_t.data_ptr(); ld_t.attn_qk_eps = 1e-6
     ad_arr = (C_Q4AttnDynDesc * 1)(C_Q4AttnDynDesc(
         exact_k=ek_t.data_ptr(), exact_v=ev_t.data_ptr(), exact_lw=elw_t.data_ptr(),
-        l1_kv=0, l1_meta=0, l2_k=0, l2_v=0, l2_lw=0, l2_r=0,
+        l1_kv=0, l1_meta=0, l2_k=0, l2_v=0, l2_lw=0, l2_r=0, leaf_kv=0,
         wpos0=16, wpos1=17, exact_cap=64, num_l1=0, cap_l1=0, a1=16, num_l2=0, cap_l2=0, a2=64,
-        l2_group_blocks=4, tail_l1_start=0, k_open=0, radius_gamma=0.25, pad0=0.0,
+        l2_group_blocks=4, tail_l1_start=0, k_open=0, open_to_leaf=0, k_leaf=0, leaf_block_size=16, pad1=0,
+        radius_gamma=0.25, pad0=0.0,
+    ))
+    l1_kv_c = torch.randn((2, 8, 16, 512), dtype=torch.bfloat16, device=dev) * 0.1
+    l1_meta_c = torch.empty((2, 8, 2, 16), dtype=torch.float32, device=dev)
+    l1_meta_c[:, :, 0, :] = 1.0
+    l1_meta_c[:, :, 1, :] = 0.2
+    l2_k_c = torch.randn((2, 2, 64, 256), dtype=torch.bfloat16, device=dev) * 0.1
+    l2_v_c = torch.randn((2, 2, 64, 256), dtype=torch.bfloat16, device=dev) * 0.1
+    l2_lw_c = torch.ones((2, 2, 64), dtype=torch.float32, device=dev)
+    l2_r_c = torch.full((2, 2, 64), 0.2, dtype=torch.float32, device=dev)
+    leaf_kv_c = torch.randn((2, 8, 16, 512), dtype=torch.bfloat16, device=dev) * 0.1
+    ad_leaf_arr = (C_Q4AttnDynDesc * 1)(C_Q4AttnDynDesc(
+        exact_k=ek_t.data_ptr(), exact_v=ev_t.data_ptr(), exact_lw=elw_t.data_ptr(),
+        l1_kv=l1_kv_c.data_ptr(), l1_meta=l1_meta_c.data_ptr(),
+        l2_k=l2_k_c.data_ptr(), l2_v=l2_v_c.data_ptr(), l2_lw=l2_lw_c.data_ptr(), l2_r=l2_r_c.data_ptr(),
+        leaf_kv=leaf_kv_c.data_ptr(),
+        wpos0=16, wpos1=17, exact_cap=64, num_l1=8, cap_l1=8, a1=16, num_l2=2, cap_l2=2, a2=64,
+        l2_group_blocks=4, tail_l1_start=8, k_open=1, open_to_leaf=1, k_leaf=2, leaf_block_size=16, pad1=0,
+        radius_gamma=0.25, pad0=0.0,
     ))
     gr_arr = (ctypes.c_uint64 * 1)(rs_c.data_ptr())
     gc_arr = (ctypes.c_uint64 * 1)(cs_c.data_ptr())
@@ -10693,82 +11724,90 @@ def _self_test_all_kernels() -> None:
     gsc_arr = (ctypes.c_uint64 * 1)(sc0_c.data_ptr())
     s_ptr = int(torch.cuda.current_stream().cuda_stream)
 
-    for tm in (1, 2):
-        h0_b.copy_(h0_init)
-        cs_c.copy_(cs_py); rs_c.copy_(rs_py)
-        ek_t.copy_(ek_py); ev_t.copy_(ev_py); elw_t.copy_(elw_py)
-        rc_c = c_dll.q4_dispatch_layers(
-            launch_fn_ptr, s_ptr, ctypes.byref(fn_tbl), ctypes.byref(ws_d),
-            l_arr, ad_arr, gr_arr, gc_arr, gsr_arr, gsc_arr,
-            cos_t.data_ptr(), sin_t.data_ptr(), 0, 2, tm, 0, 1,
-        )
-        assert rc_c == 0, f"q4_dispatch_layers(T={tm}) returned rc={rc_c}"
-        c_out = logits_c_b[:tm].clone()
+    for use_leaf in (False, True):
+        cur_ad = ad_leaf_arr if use_leaf else ad_arr
+        for tm in (1, 2):
+            h0_b.copy_(h0_init)
+            cs_c.copy_(cs_py); rs_c.copy_(rs_py)
+            ek_t.copy_(ek_py); ev_t.copy_(ev_py); elw_t.copy_(elw_py)
+            rc_c = c_dll.q4_dispatch_layers(
+                launch_fn_ptr, s_ptr, ctypes.byref(fn_tbl), ctypes.byref(ws_d),
+                l_arr, cur_ad, gr_arr, gc_arr, gsr_arr, gsc_arr,
+                cos_t.data_ptr(), sin_t.data_ptr(), 0, 2, tm, 0, 1,
+            )
+            assert rc_c == 0, f"q4_dispatch_layers(T={tm}, leaf={use_leaf}) returned rc={rc_c}"
+            c_out = logits_c_b[:tm].clone()
 
-        # Run equivalent Python sequence from identical initial state
-        cs_run, rs_run = cs_py.clone(), rs_py.clone()
-        ek_run, ev_run, elw_run = ek_py.clone(), ev_py.clone(), elw_py.clone()
-        sc0_run, sr0_run = torch.empty_like(cs_run), torch.empty_like(rs_run)
-        h_c = h0_init[:tm].clone()
-        h_n = torch.empty_like(h_c)
-        nready = False
-        for li_t in range(2):
-            if not nready:
-                hip.launch_hc_group_rmsnorm(h_c, nw_t, hc_n_b[:tm], 4, H_t, 1e-6)
+            # Run equivalent Python sequence from identical initial state
+            cs_run, rs_run = cs_py.clone(), rs_py.clone()
+            ek_run, ev_run, elw_run = ek_py.clone(), ev_py.clone(), elw_py.clone()
+            sc0_run, sr0_run = torch.empty_like(cs_run), torch.empty_like(rs_run)
+            h_c = h0_init[:tm].clone()
+            h_n = torch.empty_like(h_c)
+            nready = False
+            for li_t in range(2):
+                if not nready:
+                    hip.launch_hc_group_rmsnorm(h_c, nw_t, hc_n_b[:tm], 4, H_t, 1e-6)
+                if tm == 1:
+                    hip.launch_hc_q4_down_silu_inj_t1(q4_hc_di.qw, q4_hc_di.sm, hc_n_b[:1], hc_da_b[:1], hc_inj_b[:1], d_out_t, 4, 0.25, 1)
+                    hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, hc_da_b[:1], hc_n_b[:1], hc_mix_b[:1], 4, H_t, d_out_t)
+                else:
+                    hip.launch_hc_q4_down_silu_inj_t2(q4_hc_di.qw, q4_hc_di.sm, hc_n_b, hc_da_b, hc_inj_b, d_out_t, 4, 0.25, 1)
+                    hip.launch_hc_q4_up_sigmoid_mix_t2(q4_hc_up.qw, q4_hc_up.sm, hc_da_b, hc_n_b, hc_mix_b, 4, H_t, d_out_t)
+                if li_t == 0:
+                    hip.launch_q4_gemv(q4_gin_b.qw, q4_gin_b.sm, hc_mix_b[:tm], gdn_in_b[:tm])
+                    if tm == 1:
+                        hip.launch_gdn_conv1d_recurrence_gated_norm_t1(gdn_in_b[:1], cs_run, cw_c, cb_c, A_log_c, dt_bias_c, nw_gdn_c, rs_run, gdn_core_b[:1], 16, 32, 128, 128, 4, 4, True, 8192, 12288, 12320, 1e-6, False)
+                    else:
+                        hip.launch_gdn_conv1d_recurrence_gated_norm_multiT(gdn_in_b, cs_run, sc0_run, None, cw_c, cb_c, A_log_c, dt_bias_c, nw_gdn_c, rs_run, sr0_run, None, gdn_core_b, 2, 16, 32, 128, 128, 4, 4, True, 8192, 12288, 12320, 1e-6, False)
+                    hip.launch_q4_gemv(q4_proj4k.qw, q4_proj4k.sm, gdn_core_b[:tm], blk_out_b[:tm])
+                else:
+                    hip.launch_q4_gemv(q4_qkv_b.qw, q4_qkv_b.sm, hc_mix_b[:tm], attn_qkv_b[:tm])
+                    if tm == 1:
+                        hip.launch_attn_rmsnorm_rope_t1(attn_qkv_b[:1], qn_t, qn_t, cos_t[0], sin_t[0], q_rot_b[0], k_rot_b[0], 16, 2, 256, 64, 1e-6)
+                    else:
+                        hip.launch_attn_rmsnorm_rope_multiT(attn_qkv_b, qn_t, qn_t, cos_t, sin_t, q_rot_b, k_rot_b, 2, 16, 2, 256, 64, 1e-6)
+                    for ti_t in range(tm):
+                        if use_leaf:
+                            hip.launch_attn_photon_l2_route_t1(q_rot_b[ti_t], l2_k_c, l2_r_c, mask_b, 2, 8, 256, 2, 2, 64, 1, 0.0625, 0.25)
+                            hip.launch_attn_photon_l1_leaf_route_t1(q_rot_b[ti_t], l1_kv_c, l1_meta_c, mask_b, leaf_mask_b, 2, 8, 256, 8, 8, 16, 2, 4, 8, 2, 0.0625, 0.25)
+                            hip.launch_attn_photon_gqa_leaf_gate_t1(q_rot_b[ti_t], k_rot_b[ti_t], attn_qkv_b[ti_t:ti_t+1], ek_run, ev_run, elw_run, l1_kv_c, l1_meta_c, leaf_kv_c, l2_k_c, l2_v_c, l2_lw_c, mask_b, leaf_mask_b, attn_gated_b[ti_t:ti_t+1], 16, 2, 256, 64, 16 + ti_t, 8, 8, 16, 2, 2, 64, 4, 8, 16, 8192, 512, 0.0625)
+                        else:
+                            hip.launch_attn_photon_gqa_gate_t1(q_rot_b[ti_t], k_rot_b[ti_t], attn_qkv_b[ti_t:ti_t+1], ek_run, ev_run, elw_run, None, None, None, None, None, None, attn_gated_b[ti_t:ti_t+1], 16, 2, 256, 64, 16 + ti_t, 0, 0, 16, 0, 0, 64, 4, 0, 8192, 512, 0.0625)
+                    hip.launch_q4_gemv(q4_proj4k.qw, q4_proj4k.sm, attn_gated_b[:tm], blk_out_b[:tm])
+                if tm == 1:
+                    hip.launch_hc_residual_inject_rmsnorm_t1(h_c, blk_out_b[:1], hc_inj_b[:1], nw_t, h_n, hc_n_b[:1], 4, H_t, 1e-6)
+                    hip.launch_hc_q4_down_silu_inj_t1(q4_hc_di.qw, q4_hc_di.sm, hc_n_b[:1], hc_da_b[:1], hc_inj_b[:1], d_out_t, 4, 0.25, 1)
+                    hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, hc_da_b[:1], hc_n_b[:1], hc_mix_b[:1], 4, H_t, d_out_t)
+                else:
+                    hip.launch_hc_residual_inject_rmsnorm_multiT(h_c, blk_out_b, hc_inj_b, nw_t, h_n, hc_n_b, 2, 4, H_t, 1e-6)
+                    hip.launch_hc_q4_down_silu_inj_t2(q4_hc_di.qw, q4_hc_di.sm, hc_n_b, hc_da_b, hc_inj_b, d_out_t, 4, 0.25, 1)
+                    hip.launch_hc_q4_up_sigmoid_mix_t2(q4_hc_up.qw, q4_hc_up.sm, hc_da_b, hc_n_b, hc_mix_b, 4, H_t, d_out_t)
+                hip.launch_int8_gemv(i8_router.w_int8, i8_router.row_scale, hc_mix_b[:tm], router_b[:tm])
+                if tm == 1:
+                    hip.launch_router_topk_se_gate(router_b[:1], topk_i_b[:top_k_t], topk_w_b[:top_k_t], se_gate_b[:1], n_exp_t, top_k_t, True)
+                    hip.launch_q4_gate_up_silu_t1(q4_se_gu.qw, q4_se_gu.sm, hc_mix_b[:1], se_act_b[:1], se_i_t, H_t)
+                else:
+                    hip.launch_router_topk_se_gate_multiT(router_b, topk_i_b, topk_w_b, se_gate_b, 2, n_exp_t, top_k_t, True)
+                    hip.launch_q4_gate_up_silu_t2(q4_se_gu.qw, q4_se_gu.sm, hc_mix_b, se_act_b, se_i_t, H_t)
+                hip.launch_q4_gemv(q4_se_dn.qw, q4_se_dn.sm, se_act_b[:tm], se_out_b[:tm])
+                hip.launch_moe_q3(exps_d._gu_qw_ptrs, exps_d._gu_sm_ptrs, exps_d._dn_qw_ptrs, exps_d._dn_sm_ptrs, topk_i_b[:tm*top_k_t], topk_w_b[:tm*top_k_t], hc_mix_b[:tm], moe_act_b[:tm*top_k_t], moe_out_b[:tm], tm, top_k_t, H_t, I_d, dedup_bufs=(dedup_t if tm == 2 else None))
+                if tm == 1:
+                    hip.launch_hc_residual_inject_moe_rmsnorm_t1(h_n, moe_out_b[:1], se_out_b[:1], se_gate_b[:1], hc_inj_b[:1], nw_t, h_c, hc_n_b[:1], 4, H_t, 1e-6)
+                else:
+                    hip.launch_hc_residual_inject_moe_rmsnorm_multiT(h_n, moe_out_b, se_out_b, se_gate_b, hc_inj_b, nw_t, h_c, hc_n_b, 2, 4, H_t, 1e-6)
+                nready = True
             if tm == 1:
-                hip.launch_hc_q4_down_silu_inj_t1(q4_hc_di.qw, q4_hc_di.sm, hc_n_b[:1], hc_da_b[:1], hc_inj_b[:1], d_out_t, 4, 0.25, 1)
+                hip.launch_hc_q4_down_silu_inj_t1(q4_fhc_di.qw, q4_fhc_di.sm, hc_n_b[:1], hc_da_b[:1], None, d_out_t, 4, 0.25, 0)
                 hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, hc_da_b[:1], hc_n_b[:1], hc_mix_b[:1], 4, H_t, d_out_t)
             else:
-                hip.launch_hc_q4_down_silu_inj_t2(q4_hc_di.qw, q4_hc_di.sm, hc_n_b, hc_da_b, hc_inj_b, d_out_t, 4, 0.25, 1)
+                hip.launch_hc_q4_down_silu_inj_t2(q4_fhc_di.qw, q4_fhc_di.sm, hc_n_b, hc_da_b, None, d_out_t, 4, 0.25, 0)
                 hip.launch_hc_q4_up_sigmoid_mix_t2(q4_hc_up.qw, q4_hc_up.sm, hc_da_b, hc_n_b, hc_mix_b, 4, H_t, d_out_t)
-            if li_t == 0:
-                hip.launch_q4_gemv(q4_gin_b.qw, q4_gin_b.sm, hc_mix_b[:tm], gdn_in_b[:tm])
-                if tm == 1:
-                    hip.launch_gdn_conv1d_recurrence_gated_norm_t1(gdn_in_b[:1], cs_run, cw_c, cb_c, A_log_c, dt_bias_c, nw_gdn_c, rs_run, gdn_core_b[:1], 16, 32, 128, 128, 4, 4, True, 8192, 12288, 12320, 1e-6, False)
-                else:
-                    hip.launch_gdn_conv1d_recurrence_gated_norm_multiT(gdn_in_b, cs_run, sc0_run, None, cw_c, cb_c, A_log_c, dt_bias_c, nw_gdn_c, rs_run, sr0_run, None, gdn_core_b, 2, 16, 32, 128, 128, 4, 4, True, 8192, 12288, 12320, 1e-6, False)
-                hip.launch_q4_gemv(q4_proj4k.qw, q4_proj4k.sm, gdn_core_b[:tm], blk_out_b[:tm])
-            else:
-                hip.launch_q4_gemv(q4_qkv_b.qw, q4_qkv_b.sm, hc_mix_b[:tm], attn_qkv_b[:tm])
-                if tm == 1:
-                    hip.launch_attn_rmsnorm_rope_t1(attn_qkv_b[:1], qn_t, qn_t, cos_t[0], sin_t[0], q_rot_b[0], k_rot_b[0], 16, 2, 256, 64, 1e-6)
-                else:
-                    hip.launch_attn_rmsnorm_rope_multiT(attn_qkv_b, qn_t, qn_t, cos_t, sin_t, q_rot_b, k_rot_b, 2, 16, 2, 256, 64, 1e-6)
-                for ti_t in range(tm):
-                    hip.launch_attn_photon_gqa_gate_t1(q_rot_b[ti_t], k_rot_b[ti_t], attn_qkv_b[ti_t:ti_t+1], ek_run, ev_run, elw_run, None, None, None, None, None, None, attn_gated_b[ti_t:ti_t+1], 16, 2, 256, 64, 16 + ti_t, 0, 0, 16, 0, 0, 64, 4, 0, 8192, 512, 0.0625)
-                hip.launch_q4_gemv(q4_proj4k.qw, q4_proj4k.sm, attn_gated_b[:tm], blk_out_b[:tm])
-            if tm == 1:
-                hip.launch_hc_residual_inject_rmsnorm_t1(h_c, blk_out_b[:1], hc_inj_b[:1], nw_t, h_n, hc_n_b[:1], 4, H_t, 1e-6)
-                hip.launch_hc_q4_down_silu_inj_t1(q4_hc_di.qw, q4_hc_di.sm, hc_n_b[:1], hc_da_b[:1], hc_inj_b[:1], d_out_t, 4, 0.25, 1)
-                hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, hc_da_b[:1], hc_n_b[:1], hc_mix_b[:1], 4, H_t, d_out_t)
-            else:
-                hip.launch_hc_residual_inject_rmsnorm_multiT(h_c, blk_out_b, hc_inj_b, nw_t, h_n, hc_n_b, 2, 4, H_t, 1e-6)
-                hip.launch_hc_q4_down_silu_inj_t2(q4_hc_di.qw, q4_hc_di.sm, hc_n_b, hc_da_b, hc_inj_b, d_out_t, 4, 0.25, 1)
-                hip.launch_hc_q4_up_sigmoid_mix_t2(q4_hc_up.qw, q4_hc_up.sm, hc_da_b, hc_n_b, hc_mix_b, 4, H_t, d_out_t)
-            hip.launch_int8_gemv(i8_router.w_int8, i8_router.row_scale, hc_mix_b[:tm], router_b[:tm])
-            if tm == 1:
-                hip.launch_router_topk_se_gate(router_b[:1], topk_i_b[:top_k_t], topk_w_b[:top_k_t], se_gate_b[:1], n_exp_t, top_k_t, True)
-                hip.launch_q4_gate_up_silu_t1(q4_se_gu.qw, q4_se_gu.sm, hc_mix_b[:1], se_act_b[:1], se_i_t, H_t)
-            else:
-                hip.launch_router_topk_se_gate_multiT(router_b, topk_i_b, topk_w_b, se_gate_b, 2, n_exp_t, top_k_t, True)
-                hip.launch_q4_gate_up_silu_t2(q4_se_gu.qw, q4_se_gu.sm, hc_mix_b, se_act_b, se_i_t, H_t)
-            hip.launch_q4_gemv(q4_se_dn.qw, q4_se_dn.sm, se_act_b[:tm], se_out_b[:tm])
-            hip.launch_moe_q3(exps_d._gu_qw_ptrs, exps_d._gu_sm_ptrs, exps_d._dn_qw_ptrs, exps_d._dn_sm_ptrs, topk_i_b[:tm*top_k_t], topk_w_b[:tm*top_k_t], hc_mix_b[:tm], moe_act_b[:tm*top_k_t], moe_out_b[:tm], tm, top_k_t, H_t, I_d, dedup_bufs=(dedup_t if tm == 2 else None))
-            if tm == 1:
-                hip.launch_hc_residual_inject_moe_rmsnorm_t1(h_n, moe_out_b[:1], se_out_b[:1], se_gate_b[:1], hc_inj_b[:1], nw_t, h_c, hc_n_b[:1], 4, H_t, 1e-6)
-            else:
-                hip.launch_hc_residual_inject_moe_rmsnorm_multiT(h_n, moe_out_b, se_out_b, se_gate_b, hc_inj_b, nw_t, h_c, hc_n_b, 2, 4, H_t, 1e-6)
-            nready = True
-        if tm == 1:
-            hip.launch_hc_q4_down_silu_inj_t1(q4_fhc_di.qw, q4_fhc_di.sm, hc_n_b[:1], hc_da_b[:1], None, d_out_t, 4, 0.25, 0)
-            hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, hc_da_b[:1], hc_n_b[:1], hc_mix_b[:1], 4, H_t, d_out_t)
-        else:
-            hip.launch_hc_q4_down_silu_inj_t2(q4_fhc_di.qw, q4_fhc_di.sm, hc_n_b, hc_da_b, None, d_out_t, 4, 0.25, 0)
-            hip.launch_hc_q4_up_sigmoid_mix_t2(q4_hc_up.qw, q4_hc_up.sm, hc_da_b, hc_n_b, hc_mix_b, 4, H_t, d_out_t)
-        hip.launch_quantize_bf16_g32(hc_mix_b[:tm], pq_qx, pq_csc, pq_csum, tm, H_t)
-        hip.launch_q4_gemv_pq(q4_gin_b.qw, q4_gin_b.sm, pq_qx, pq_csc, pq_csum, logits_c_b[:tm], tm, H_t)
-        c_py_err = (c_out.float() - logits_c_b[:tm].float()).abs().max().item()
-        assert c_py_err == 0.0, f"C vs Python dispatcher mismatch (T={tm}): err={c_py_err}"
+            hip.launch_quantize_bf16_g32(hc_mix_b[:tm], pq_qx, pq_csc, pq_csum, tm, H_t)
+            hip.launch_q4_gemv_pq(q4_gin_b.qw, q4_gin_b.sm, pq_qx, pq_csc, pq_csum, logits_c_b[:tm], tm, H_t)
+            assert not torch.isnan(c_out).any() and not torch.isnan(logits_c_b[:tm]).any(), f"NaN in dispatcher output (T={tm}, leaf={use_leaf})"
+            c_py_err = (c_out.float() - logits_c_b[:tm].float()).abs().max().item()
+            assert c_py_err == 0.0, f"C vs Python dispatcher mismatch (T={tm}, leaf={use_leaf}): err={c_py_err}"
 
     # Measure CPU_enqueue time for C dispatch (2 layers x 20 calls = 40 layers worth) vs single C loop
     torch.cuda.synchronize()
@@ -10781,7 +11820,7 @@ def _self_test_all_kernels() -> None:
         )
     c_enq_40l_ms = (time.perf_counter() - te0) * 1000.0
     torch.cuda.synchronize()
-    print(f"  [C99 dispatch]     C vs Python max_err=0.00000 (T=1/2) | 40L CPU_enqueue={c_enq_40l_ms:.2f}ms")
+    print(f"  [C99 dispatch]     C vs Python max_err=0.00000 (T=1/2 Exact & Leaf) | 40L CPU_enqueue={c_enq_40l_ms:.2f}ms")
 
 
 if __name__ == "__main__":

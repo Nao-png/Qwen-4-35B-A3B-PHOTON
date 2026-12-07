@@ -66,6 +66,8 @@ typedef struct {
     uint64_t res_moe_norm_multiT;
     uint64_t res_moe_t1;
     uint64_t res_moe_multiT;
+    uint64_t attn_l1_leaf_route_t1;
+    uint64_t attn_photon_gqa_leaf_t1;
 } Q4FuncTable;
 
 typedef struct {
@@ -83,6 +85,7 @@ typedef struct {
     uint64_t k_rot;
     uint64_t attn_gated;
     uint64_t open_g_mask;
+    uint64_t open_leaf_mask;
     uint64_t router;
     uint64_t topk_i;
     uint64_t topk_w;
@@ -117,7 +120,7 @@ typedef struct {
     int32_t attn_nqh_hd;
     int32_t attn_k_rot_stride_elems;
     int32_t n_layers;
-    int32_t pad0;
+    int32_t open_leaf_mask_stride;
     float f_eps;
     float f_inv_hc;
 } Q4WorkspaceDesc;
@@ -205,6 +208,7 @@ typedef struct {
     uint64_t l2_v;
     uint64_t l2_lw;
     uint64_t l2_r;
+    uint64_t leaf_kv;
     int32_t wpos0;
     int32_t wpos1;
     int32_t exact_cap;
@@ -217,6 +221,10 @@ typedef struct {
     int32_t l2_group_blocks;
     int32_t tail_l1_start;
     int32_t k_open;
+    int32_t open_to_leaf;
+    int32_t k_leaf;
+    int32_t leaf_block_size;
+    int32_t pad1;
     float radius_gamma;
     float pad0;
 } Q4AttnDynDesc;
@@ -496,6 +504,8 @@ Q4_EXPORT int q4_dispatch_layers(
             int32_t kv_groups = ld->attn_nqh / ld->attn_nkvh;
             uint64_t mask_ptr = (ad->num_l2 > 0) ? ws->open_g_mask : 0ULL;
             int32_t mask_stride = (ad->num_l2 > 0) ? ws->open_g_mask_stride : 0;
+            uint64_t leaf_mask_ptr = (ad->open_to_leaf && ad->num_l1 > 0 && ad->k_leaf > 0) ? ws->open_leaf_mask : 0ULL;
+            int32_t leaf_mask_stride = (leaf_mask_ptr != 0ULL) ? ws->open_leaf_mask_stride : 0;
             for (int32_t ti = 0; ti < T; ++ti) {
                 uint64_t q_t = ws->q_rot + (uint64_t)ti * (uint64_t)ws->attn_nqh_hd * 2ULL;
                 uint64_t k_t = ws->k_rot + (uint64_t)ti * (uint64_t)ws->attn_k_rot_stride_elems * 2ULL;
@@ -519,7 +529,55 @@ Q4_EXPORT int q4_dispatch_layers(
                     if (rc != 0) return rc;
                 }
 
-                {
+                if (leaf_mask_ptr != 0ULL) {
+                    void* lr0 = (void*)(uintptr_t)q_t;
+                    void* lr1 = (void*)(uintptr_t)ad->l1_kv;
+                    void* lr2 = (void*)(uintptr_t)ad->l1_meta;
+                    void* lr3 = (void*)(uintptr_t)mask_ptr;
+                    void* lr4 = (void*)(uintptr_t)leaf_mask_ptr;
+                    int32_t aKV = kv_groups, aH = ld->attn_hd, aN1 = ad->num_l1, aC1 = ad->cap_l1, aA1 = ad->a1;
+                    int32_t aN2 = ad->num_l2, aGB = ad->l2_group_blocks, aTL = ad->tail_l1_start, aKL = ad->k_leaf;
+                    int32_t aMS = mask_stride, aLMS = leaf_mask_stride;
+                    float aSc = ld->attn_scaling, aRg = ad->radius_gamma;
+                    void* lrargs[18] = {
+                        &lr0, &lr1, &lr2, &lr3, &lr4,
+                        &aKV, &aH, &aN1, &aC1, &aA1, &aN2, &aGB, &aTL, &aKL, &aMS, &aLMS, &aSc, &aRg
+                    };
+                    rc = launch(
+                        (void*)(uintptr_t)fn->attn_l1_leaf_route_t1,
+                        (uint32_t)ld->attn_nkvh, 1, 1, 256, 1, 1, 0, stream, lrargs, NULL
+                    );
+                    if (rc != 0) return rc;
+
+                    void* g0 = (void*)(uintptr_t)q_t;
+                    void* g1 = (void*)(uintptr_t)k_t;
+                    void* g2 = (void*)(uintptr_t)qkv_t;
+                    void* g3 = (void*)(uintptr_t)ad->exact_k;
+                    void* g4 = (void*)(uintptr_t)ad->exact_v;
+                    void* g5 = (void*)(uintptr_t)ad->exact_lw;
+                    void* g6 = (void*)(uintptr_t)ad->l1_kv;
+                    void* g7 = (void*)(uintptr_t)ad->l1_meta;
+                    void* g8 = (void*)(uintptr_t)ad->leaf_kv;
+                    void* g9 = (void*)(uintptr_t)(ad->num_l2 > 0 ? ad->l2_k : 0ULL);
+                    void* g10 = (void*)(uintptr_t)(ad->num_l2 > 0 ? ad->l2_v : 0ULL);
+                    void* g11 = (void*)(uintptr_t)(ad->num_l2 > 0 ? ad->l2_lw : 0ULL);
+                    void* g12 = (void*)(uintptr_t)mask_ptr;
+                    void* g13 = (void*)(uintptr_t)leaf_mask_ptr;
+                    void* g14 = (void*)(uintptr_t)gate_t;
+                    int32_t a0 = ld->attn_nqh, a1_ = ld->attn_nkvh, a2_ = ld->attn_hd, a3_ = ad->exact_cap, a4_ = wpos;
+                    int32_t a5 = ad->num_l1, a6 = ad->cap_l1, a7 = ad->a1, a8 = ad->num_l2, a9 = ad->cap_l2, a10 = ad->a2;
+                    int32_t a11 = ad->l2_group_blocks, a12 = ad->tail_l1_start, a13 = ad->leaf_block_size;
+                    int32_t a14 = ld->attn_q_out, a15 = ld->attn_k_out, a16 = mask_stride, a17 = leaf_mask_stride;
+                    void* gargs[34] = {
+                        &g0, &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14,
+                        &a0, &a1_, &a2_, &a3_, &a4_, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15, &a16, &a17, &aSc
+                    };
+                    rc = launch(
+                        (void*)(uintptr_t)fn->attn_photon_gqa_leaf_t1,
+                        (uint32_t)ld->attn_nqh, 1, 1, 256, 1, 1, 0, stream, gargs, NULL
+                    );
+                    if (rc != 0) return rc;
+                } else {
                     void* g0 = (void*)(uintptr_t)q_t;
                     void* g1 = (void*)(uintptr_t)k_t;
                     void* g2 = (void*)(uintptr_t)qkv_t;
