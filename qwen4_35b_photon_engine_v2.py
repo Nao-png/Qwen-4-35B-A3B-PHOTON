@@ -5549,7 +5549,7 @@ def main() -> None:
                         mtp_head, gpu_device=device, quantize_lm_head=False, quantize_router=False, use_dense_q4=use_dense_q4
                     )
                 )
-                s_q3m = convert_or_load_mtp_q3_resident(mtp_head, device, args.offload_dir, use_zero_copy=False, strata_experts=128)
+                s_q3m = convert_or_load_mtp_q3_resident(mtp_head, device, args.offload_dir, use_zero_copy=True, strata_experts=0)
                 s_m.update(s_q3m)
                 mtp_head = mtp_head.to(device)
                 mtp_head._hip_mtp_pre_applied = True

@@ -68,6 +68,8 @@ typedef struct {
     uint64_t res_moe_multiT;
     uint64_t attn_l1_leaf_route_t1;
     uint64_t attn_photon_gqa_leaf_t1;
+    uint64_t router_t2_dedup;
+    uint64_t moe_dn_t2_dedup;
 } Q4FuncTable;
 
 typedef struct {
@@ -254,8 +256,8 @@ static int launch_q4_gemv_fused(
     int32_t rpb;
     uint64_t kfn;
     if (T == 1) {
-        if (out_f > 32768) { rpb = (256 / lanes) * 2; kfn = fn->q4_gemv_t1_v2; }
-        else               { rpb = (256 / lanes);     kfn = fn->q4_gemv_t1_v1; }
+        if (out_f > 32768 || (out_f == 2048 && in_f == 512)) { rpb = (256 / lanes) * 2; kfn = fn->q4_gemv_t1_v2; }
+        else                                                   { rpb = (256 / lanes);     kfn = fn->q4_gemv_t1_v1; }
     } else {
         if (out_f >= 2048) { rpb = (256 / lanes) * 2; kfn = fn->q4_gemv_t2_v2; }
         else               { rpb = (256 / lanes);     kfn = fn->q4_gemv_t2_v1; }
@@ -662,9 +664,17 @@ Q4_EXPORT int q4_dispatch_layers(
             void* p2 = (void*)(uintptr_t)ws->topk_w;
             void* p3 = (void*)(uintptr_t)ws->se_gate;
             int32_t aE = ld->n_exp, aK = ld->top_k, aN = ld->norm_topk;
-            void* args[7] = { &p0, &p1, &p2, &p3, &aE, &aK, &aN };
-            uint64_t kfn = (T == 1) ? fn->router_t1 : fn->router_multiT;
-            rc = launch((void*)(uintptr_t)kfn, 1, (uint32_t)T, 1, 256, 1, 1, 0, stream, args, NULL);
+            if (T == 1) {
+                void* args[7] = { &p0, &p1, &p2, &p3, &aE, &aK, &aN };
+                rc = launch((void*)(uintptr_t)fn->router_t1, 1, 1, 1, 256, 1, 1, 0, stream, args, NULL);
+            } else {
+                void* p4 = (void*)(uintptr_t)ws->dedup_slots;
+                void* p5 = (void*)(uintptr_t)ws->dedup_c0;
+                void* p6 = (void*)(uintptr_t)ws->dedup_c1;
+                void* p7 = (void*)(uintptr_t)ws->dedup_nu;
+                void* args[11] = { &p0, &p1, &p2, &p3, &p4, &p5, &p6, &p7, &aE, &aK, &aN };
+                rc = launch((void*)(uintptr_t)fn->router_t2_dedup, 1, 1, 1, 256, 1, 1, 0, stream, args, NULL);
+            }
             if (rc != 0) return rc;
         }
 
@@ -689,33 +699,41 @@ Q4_EXPORT int q4_dispatch_layers(
         );
         if (rc != 0) return rc;
 
-        /* 6. Routed MoE Q3 (with dedup_t2 for T == 2) */
+        /* 6. Routed MoE Q3 (with fused router_t2_dedup + moe_gu_t2_dedup + moe_dn_t2_dedup for T == 2) */
         {
             int32_t K = ld->top_k;
             int32_t I = ld->moe_i;
             int32_t ng_h = H / 128;
             int32_t ng_i = I / 128;
             if (T == 2) {
-                void* d0 = (void*)(uintptr_t)ws->topk_i;
+                void* p0 = (void*)(uintptr_t)ld->moe_gu_qw_ptrs;
+                void* p1 = (void*)(uintptr_t)ld->moe_gu_sm_ptrs;
                 void* d1 = (void*)(uintptr_t)ws->dedup_slots;
                 void* d2 = (void*)(uintptr_t)ws->dedup_c0;
                 void* d3 = (void*)(uintptr_t)ws->dedup_c1;
                 void* d4 = (void*)(uintptr_t)ws->dedup_nu;
-                int32_t aK = K;
-                void* dargs[6] = { &d0, &d1, &d2, &d3, &d4, &aK };
-                rc = launch((void*)(uintptr_t)fn->moe_dedup_t2, 1, 1, 1, 32, 1, 1, 0, stream, dargs, NULL);
-                if (rc != 0) return rc;
-
-                void* p0 = (void*)(uintptr_t)ld->moe_gu_qw_ptrs;
-                void* p1 = (void*)(uintptr_t)ld->moe_gu_sm_ptrs;
                 void* p5 = (void*)(uintptr_t)ws->hc_mix;
                 void* p6 = (void*)(uintptr_t)ws->moe_act;
                 int32_t aH = H, aI = I, aNGh = ng_h;
-                void* gargs[12] = { &p0, &p1, &d1, &d2, &d3, &d4, &p5, &p6, &aK, &aH, &aI, &aNGh };
+                void* gargs[12] = { &p0, &p1, &d1, &d2, &d3, &d4, &p5, &p6, &K, &aH, &aI, &aNGh };
                 uint32_t smem1 = (uint32_t)(2 * (H + ng_h * 8));
                 rc = launch(
                     (void*)(uintptr_t)fn->moe_gu_t2_dedup,
                     (uint32_t)((I + 31) / 32), (uint32_t)(2 * K), 1, 256, 1, 1, smem1, stream, gargs, NULL
+                );
+                if (rc != 0) return rc;
+
+                void* q0 = (void*)(uintptr_t)ld->moe_dn_qw_ptrs;
+                void* q1 = (void*)(uintptr_t)ld->moe_dn_sm_ptrs;
+                void* q6 = (void*)(uintptr_t)ws->topk_w;
+                void* q7 = (void*)(uintptr_t)ws->moe_act;
+                void* q8 = (void*)(uintptr_t)ws->moe_out;
+                int32_t aNGi = ng_i;
+                void* qargs[13] = { &q0, &q1, &d1, &d2, &d3, &d4, &q6, &q7, &q8, &K, &aH, &aI, &aNGi };
+                uint32_t smem2 = (uint32_t)(2 * K * (I + ng_i * 8));
+                rc = launch(
+                    (void*)(uintptr_t)fn->moe_dn_t2_dedup,
+                    (uint32_t)((H + 63) / 64), 1, 1, 256, 1, 1, smem2, stream, qargs, NULL
                 );
                 if (rc != 0) return rc;
             } else {
@@ -732,22 +750,22 @@ Q4_EXPORT int q4_dispatch_layers(
                     (uint32_t)((I + 31) / 32), (uint32_t)(T * K), 1, 256, 1, 1, smem1, stream, gargs, NULL
                 );
                 if (rc != 0) return rc;
-            }
 
-            void* q0 = (void*)(uintptr_t)ld->moe_dn_qw_ptrs;
-            void* q1 = (void*)(uintptr_t)ld->moe_dn_sm_ptrs;
-            void* q2 = (void*)(uintptr_t)ws->topk_i;
-            void* q3 = (void*)(uintptr_t)ws->topk_w;
-            void* q4 = (void*)(uintptr_t)ws->moe_act;
-            void* q5 = (void*)(uintptr_t)ws->moe_out;
-            int32_t aT = T, aK = K, aH = H, aI = I, aNGi = ng_i;
-            void* qargs[11] = { &q0, &q1, &q2, &q3, &q4, &q5, &aT, &aK, &aH, &aI, &aNGi };
-            uint32_t smem2 = (uint32_t)(K * (I + ng_i * 8));
-            rc = launch(
-                (void*)(uintptr_t)fn->moe_dn,
-                (uint32_t)((H + 63) / 64), (uint32_t)T, 1, 256, 1, 1, smem2, stream, qargs, NULL
-            );
-            if (rc != 0) return rc;
+                void* q0 = (void*)(uintptr_t)ld->moe_dn_qw_ptrs;
+                void* q1 = (void*)(uintptr_t)ld->moe_dn_sm_ptrs;
+                void* q2 = (void*)(uintptr_t)ws->topk_i;
+                void* q3 = (void*)(uintptr_t)ws->topk_w;
+                void* q4 = (void*)(uintptr_t)ws->moe_act;
+                void* q5 = (void*)(uintptr_t)ws->moe_out;
+                int32_t aNGi = ng_i;
+                void* qargs[11] = { &q0, &q1, &q2, &q3, &q4, &q5, &aT, &aK, &aH, &aI, &aNGi };
+                uint32_t smem2 = (uint32_t)(K * (I + ng_i * 8));
+                rc = launch(
+                    (void*)(uintptr_t)fn->moe_dn,
+                    (uint32_t)((H + 63) / 64), (uint32_t)T, 1, 256, 1, 1, smem2, stream, qargs, NULL
+                );
+                if (rc != 0) return rc;
+            }
         }
 
         /* 7. Fused Residual Inject 2 + optional next RMSNorm */

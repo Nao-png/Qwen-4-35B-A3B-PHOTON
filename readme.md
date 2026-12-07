@@ -313,7 +313,6 @@ python qwen4_35b_photon_engine_v2.py \
 | [`qwen4_35b_photon_engine_v2.py`](./qwen4_35b_photon_engine_v2.py) | 5,431 | **主力統合推論エンジン（v3）**。Group-First INT4 / Q3 MoE、PHOTON 階層 KV、32GB ストリーミングロード、SSD PLE、MTP 投機的デコード、ベンチマーク＆対話 CLI |
 | [`qwen4_hip_kernels.py`](./qwen4_hip_kernels.py) | 10,788 | **AMD ROCm 向け 58 種 HIPRTC JIT カーネル群**。`sudot4` INT8/Q3/Q4 GEMV、融合 GDN / HC / SE、PHOTON L2 ルーター、Dual-Pool Zero-Copy ランタイム |
 | [`qwen4_hip_dispatch.c`](./qwen4_hip_dispatch.c) | 747 | **C99 ネイティブ HIP ディスパッチャ**（`T=1` デコード / `T=2` MTP 検証）。VS2022 `cl.exe` でフリースタンディング DLL 化 |
-| [`apply_photon_needle_patch.py`](./apply_photon_needle_patch.py) | 779 | Needle 精度改善（Hard-Anchor + NoPE + `beta=12.0`）および 4K チャンクプリフィル MTP OOM 対策パッチ（コミット `1393126` にて本体へ反映・検証済み） |
 | [`qwen4_35b_photon_converter.py`](./qwen4_35b_photon_converter.py) | 643 | 10 層 Attention 向け Hopfield 逆温度 $\beta_l$ 自動キャリブレーション＆変換スクリプト（CUDA / MPS / CPU 対応） |
 | [`qwen4_35b_photon_engine.py`](./qwen4_35b_photon_engine.py) | 751 | 軽量版 PHOTON 推論エンジン（`DynamicCache` バイパス + `--offload_ple_cpu` + カスタムループ） |
 | [`photon_technical_report.md`](./photon_technical_report.md) | 245 | PHOTON の理論背景・富士通公式発表（一次情報）・変換手順・検証結果の技術リファレンス |
