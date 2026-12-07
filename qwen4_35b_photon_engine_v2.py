@@ -4613,6 +4613,8 @@ class Qwen4PhotonInferenceEngine:
             pos += 1
             yield tok_id, None
 
+        if fast_runner is not None:
+            fast_runner.flush_pending_gdn_len()
         decode_sec = time.perf_counter() - t_dec0
         yield -1, self._build_stats(prompt_len, gen_count, ttft_sec, decode_sec)
 
@@ -4807,8 +4809,7 @@ class Qwen4PhotonInferenceEngine:
                     total_accepted += n_match
                     n_keep_in_cache = n_match + 1
                     fast_runner.commit_or_rollback(past_cache, n_keep=n_keep_in_cache, verify_len=verify_len)
-                    for m, snap in zip(self.hooked_layers, hop_snaps):
-                        m._fast_photon_cache.rollback(snap, num_accepted=n_keep_in_cache)
+                    fast_runner.rollback_photon_caches(self.hooked_layers, hop_snaps, n_keep_in_cache)
 
                     emitted = draft_tokens[:n_match] + [bonus_tok]
                     assert h4_v is not None
@@ -4933,6 +4934,8 @@ class Qwen4PhotonInferenceEngine:
                     elif n_match == 0:
                         cur_gamma = max(min_draft_len, cur_gamma - 1)
         finally:
+            if use_stage3_fast_mtp and fast_runner is not None:
+                fast_runner.flush_pending_gdn_len()
             self._capture_pre_mixer_h4 = False
             self._last_pre_mixer_h4 = None
 

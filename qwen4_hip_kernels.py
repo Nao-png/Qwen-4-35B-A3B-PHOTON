@@ -3945,6 +3945,40 @@ extern "C" __global__ void hc_q4_down_silu_inj_t1_pq(
     int out_f, int in_f, int d_out, int hc_count, float inv_hc, int has_inj
 ) {
     int n_chunks = in_f >> 5;
+    if (in_f >= 4096 && out_f <= 512) {
+        int row_local = threadIdx.x >> 6;
+        int sub_wave = (threadIdx.x >> 5) & 1;
+        int lane32 = threadIdx.x & 31;
+        int l = threadIdx.x & 63;
+        int row = blockIdx.x * 4 + row_local;
+        float acc = 0.0f;
+        if (row < out_f) {
+            const uint4* r_qw = qw_u4 + (unsigned long long)row * n_chunks;
+            const half2_s* r_sm = sm_h2 + (unsigned long long)row * n_chunks;
+            for (int c = l; c < n_chunks; c += 64) {
+                uint4 pw = r_qw[c];
+                half2_s sm = r_sm[c];
+                int d = dot32_q4_sdot4(pw, g_qx + (c << 3));
+                acc = __fmaf_rn((float)d, (float)sm.x * g_csc[c], acc);
+                acc = __fmaf_rn((float)sm.y, g_csum[c], acc);
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc += __shfl_down(acc, off, 32);
+        __shared__ float s0[4][2];
+        if (lane32 == 0) s0[row_local][sub_wave] = acc;
+        __syncthreads();
+        if (row < out_f && l == 0) {
+            float s = (s0[row_local][0] + s0[row_local][1]) * inv_hc;
+            if (row < d_out) {
+                out_da[row] = f32_to_bf16(s / (1.0f + __expf(-s)));
+            } else if (has_inj && row < d_out + hc_count) {
+                out_inj[row - d_out] = f32_to_bf16(2.0f / (1.0f + __expf(-s)));
+            }
+        }
+        return;
+    }
+
     int lanes = (n_chunks >= 32) ? 16 : 8;
     int rows_per_block = 256 / lanes;
     int row = blockIdx.x * rows_per_block + (threadIdx.x / lanes);
@@ -3983,12 +4017,6 @@ extern "C" __global__ void hc_q4_down_silu_inj_t2_pq(
     int out_f, int in_f, int d_out, int hc_count, float inv_hc, int has_inj
 ) {
     int n_chunks = in_f >> 5;
-    int lanes = (n_chunks >= 32) ? 16 : 8;
-    int rows_per_block = 256 / lanes;
-    int row = blockIdx.x * rows_per_block + (threadIdx.x / lanes);
-    int l = threadIdx.x & (lanes - 1);
-    if (row >= out_f) return;
-
     int qx_str = in_f >> 2;
     const unsigned int* g_qx0 = g_qx;
     const unsigned int* g_qx1 = g_qx + qx_str;
@@ -3996,6 +4024,59 @@ extern "C" __global__ void hc_q4_down_silu_inj_t2_pq(
     const float* g_csc1 = g_csc + n_chunks;
     const float* g_csum0 = g_csum;
     const float* g_csum1 = g_csum + n_chunks;
+
+    if (in_f >= 4096 && out_f <= 512) {
+        int row_local = threadIdx.x >> 6;
+        int sub_wave = (threadIdx.x >> 5) & 1;
+        int lane32 = threadIdx.x & 31;
+        int l = threadIdx.x & 63;
+        int row = blockIdx.x * 4 + row_local;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        if (row < out_f) {
+            const uint4* r_qw = qw_u4 + (unsigned long long)row * n_chunks;
+            const half2_s* r_sm = sm_h2 + (unsigned long long)row * n_chunks;
+            for (int c = l; c < n_chunks; c += 64) {
+                uint4 pw = r_qw[c];
+                half2_s sm = r_sm[c];
+                int d0, d1;
+                dot32_q4_sdot4_t2(pw, g_qx0 + (c << 3), g_qx1 + (c << 3), d0, d1);
+                acc0 = __fmaf_rn((float)d0, (float)sm.x * g_csc0[c], acc0);
+                acc0 = __fmaf_rn((float)sm.y, g_csum0[c], acc0);
+                acc1 = __fmaf_rn((float)d1, (float)sm.x * g_csc1[c], acc1);
+                acc1 = __fmaf_rn((float)sm.y, g_csum1[c], acc1);
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            acc0 += __shfl_down(acc0, off, 32);
+            acc1 += __shfl_down(acc1, off, 32);
+        }
+        __shared__ float s0[4][2], s1[4][2];
+        if (lane32 == 0) {
+            s0[row_local][sub_wave] = acc0;
+            s1[row_local][sub_wave] = acc1;
+        }
+        __syncthreads();
+        if (row < out_f && l == 0) {
+            float s0_tot = (s0[row_local][0] + s0[row_local][1]) * inv_hc;
+            float s1_tot = (s1[row_local][0] + s1[row_local][1]) * inv_hc;
+            if (row < d_out) {
+                out_da[row] = f32_to_bf16(s0_tot / (1.0f + __expf(-s0_tot)));
+                out_da[d_out + row] = f32_to_bf16(s1_tot / (1.0f + __expf(-s1_tot)));
+            } else if (has_inj && row < d_out + hc_count) {
+                int j = row - d_out;
+                out_inj[j] = f32_to_bf16(2.0f / (1.0f + __expf(-s0_tot)));
+                out_inj[hc_count + j] = f32_to_bf16(2.0f / (1.0f + __expf(-s1_tot)));
+            }
+        }
+        return;
+    }
+
+    int lanes = (n_chunks >= 32) ? 16 : 8;
+    int rows_per_block = 256 / lanes;
+    int row = blockIdx.x * rows_per_block + (threadIdx.x / lanes);
+    int l = threadIdx.x & (lanes - 1);
+    if (row >= out_f) return;
 
     const uint4* r_qw = qw_u4 + (unsigned long long)row * n_chunks;
     const half2_s* r_sm = sm_h2 + (unsigned long long)row * n_chunks;
@@ -5699,6 +5780,341 @@ extern "C" __global__ void attn_photon_gqa_leaf_gate_t1(
         out_gated[q_h * hd + d] = f32_to_bf16(out_d / (1.0f + __expf(-gate_d)));
     }
 }
+
+// =========================================================================
+// 42. GDN k_split=4 Register-Cached Kernels (T=1 & T=2, k_dim=128, v_dim=128)
+// =========================================================================
+extern "C" __global__ void gdn_conv1d_qk_l2norm_multiT(
+    const unsigned short* __restrict__ gdn_in,   // [T, gdn_in_stride] bf16
+    unsigned short* __restrict__ conv_state,     // [C_qkv, state_len] bf16
+    unsigned short* __restrict__ save_conv_t0,   // [C_qkv, state_len] bf16 or NULL
+    const unsigned short* __restrict__ conv_w,   // [C_qkv, k_sz] bf16
+    const unsigned short* __restrict__ conv_b,   // [C_qkv] bf16 or NULL
+    float* __restrict__ out_qk_fp32,             // [4, key_dim] fp32: q0, q1, k0, k1
+    int T, int gdn_in_stride,
+    int num_k_heads, int k_dim, int state_len, int k_sz, int apply_silu
+) {
+    int hk = blockIdx.x;
+    int vi = threadIdx.x;
+    int key_dim = num_k_heads * k_dim;
+    int wave = vi >> 5;
+    int lane = vi & 31;
+    __shared__ float s_qk[8];
+    __shared__ float q_inv_n, k_inv_n;
+
+    for (int t = 0; t < T; ++t) {
+        const unsigned short* g_t = gdn_in + (unsigned long long)t * gdn_in_stride;
+        int q_ch = hk * k_dim + vi;
+        int k_ch = key_dim + q_ch;
+        float qv = (vi < k_dim) ? gdn_conv1d_step_ch(conv_state, g_t[q_ch], conv_w, conv_b, q_ch, state_len, k_sz, apply_silu) : 0.0f;
+        float kv = (vi < k_dim) ? gdn_conv1d_step_ch(conv_state, g_t[k_ch], conv_w, conv_b, k_ch, state_len, k_sz, apply_silu) : 0.0f;
+        if (t == 0 && save_conv_t0 != 0 && vi < k_dim) {
+            unsigned short* qs = conv_state + (unsigned long long)q_ch * state_len;
+            unsigned short* qd = save_conv_t0 + (unsigned long long)q_ch * state_len;
+            unsigned short* ks = conv_state + (unsigned long long)k_ch * state_len;
+            unsigned short* kd_s = save_conv_t0 + (unsigned long long)k_ch * state_len;
+            for (int j = 0; j < state_len; ++j) {
+                qd[j] = qs[j];
+                kd_s[j] = ks[j];
+            }
+        }
+        float qsq = qv * qv;
+        float ksq = kv * kv;
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            qsq += __shfl_down(qsq, off, 32);
+            ksq += __shfl_down(ksq, off, 32);
+        }
+        if (lane == 0) { s_qk[wave] = qsq; s_qk[4 + wave] = ksq; }
+        __syncthreads();
+        if (vi == 0) {
+            float qs = s_qk[0] + s_qk[1] + s_qk[2] + s_qk[3];
+            float ks = s_qk[4] + s_qk[5] + s_qk[6] + s_qk[7];
+            q_inv_n = rsqrtf(qs + 1e-6f) * rsqrtf((float)k_dim);
+            k_inv_n = rsqrtf(ks + 1e-6f);
+        }
+        __syncthreads();
+        if (vi < k_dim) {
+            out_qk_fp32[(unsigned long long)t * key_dim + q_ch] = qv * q_inv_n;
+            out_qk_fp32[(unsigned long long)(2 + t) * key_dim + q_ch] = kv * k_inv_n;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void gdn_recur_vconv_norm_reg32_t1(
+    const unsigned short* __restrict__ gdn_in,
+    unsigned short* __restrict__ conv_state,
+    const unsigned short* __restrict__ conv_w,
+    const unsigned short* __restrict__ conv_b,
+    const float* __restrict__ gdn_qk_fp32,
+    const float* __restrict__ A_log,
+    const unsigned short* __restrict__ dt_bias,
+    const unsigned short* __restrict__ norm_w,
+    float* __restrict__ rec_state,
+    unsigned short* __restrict__ out_bf16,
+    int num_k_heads, int num_v_heads, int state_len, int k_sz, int apply_silu,
+    int z_off, int b_off, int a_off, float norm_eps, int use_sigmoid_gate
+) {
+    int hv = blockIdx.x;
+    int rep = num_v_heads / num_k_heads;
+    int hk = hv / rep;
+    int tid = threadIdx.x;
+    int vi = tid & 127;
+    int ks = tid >> 7;
+    int key_dim = num_k_heads * 128;
+
+    __shared__ float sq0[128], sk0[128], s_v0[128];
+    __shared__ float s_red[4][128];
+    __shared__ float s_obuf[4];
+    __shared__ float s_orstd;
+
+    if (ks == 0) {
+        int v_ch = key_dim * 2 + hv * 128 + vi;
+        s_v0[vi] = gdn_conv1d_step_ch(conv_state, gdn_in[v_ch], conv_w, conv_b, v_ch, state_len, k_sz, apply_silu);
+        sq0[vi] = gdn_qk_fp32[hk * 128 + vi];
+        sk0[vi] = gdn_qk_fp32[2 * key_dim + hk * 128 + vi];
+    }
+    __syncthreads();
+
+    float neg_exp_A = -__expf(A_log[hv]);
+    float av = bf16_to_f32(gdn_in[a_off + hv]) + bf16_to_f32(dt_bias[hv]);
+    float sp = (av > 20.0f) ? av : __logf(1.0f + __expf(av));
+    float d0 = __expf(neg_exp_A * sp);
+    float bv = bf16_to_f32(gdn_in[b_off + hv]);
+    float b0 = 1.0f / (1.0f + __expf(-bv));
+
+    float* st_h = rec_state + (unsigned long long)hv * 128 * 128;
+    int k_base = ks * 32;
+    float s_reg[32];
+    float p_kv0 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int ki = k_base + i;
+        float sv = st_h[ki * 128 + vi];
+        s_reg[i] = sv;
+        p_kv0 += sk0[ki] * (sv * d0);
+    }
+    s_red[ks][vi] = p_kv0;
+    __syncthreads();
+
+    float kv_mem0 = s_red[0][vi] + s_red[1][vi] + s_red[2][vi] + s_red[3][vi];
+    float delta0 = (s_v0[vi] - kv_mem0) * b0;
+
+    float p_out0 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int ki = k_base + i;
+        float s0 = s_reg[i] * d0 + sk0[ki] * delta0;
+        st_h[ki * 128 + vi] = s0;
+        p_out0 += sq0[ki] * s0;
+    }
+    s_red[ks][vi] = p_out0;
+    __syncthreads();
+
+    float out0 = (ks == 0) ? (s_red[0][vi] + s_red[1][vi] + s_red[2][vi] + s_red[3][vi]) : 0.0f;
+    float osq = out0 * out0;
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) osq += __shfl_down(osq, off, 32);
+    if (ks == 0 && (vi & 31) == 0) s_obuf[vi >> 5] = osq;
+    __syncthreads();
+    if (tid == 0) {
+        float ot = s_obuf[0] + s_obuf[1] + s_obuf[2] + s_obuf[3];
+        s_orstd = rsqrtf(ot / 128.0f + norm_eps);
+    }
+    __syncthreads();
+    if (ks == 0) {
+        float nw = bf16_to_f32(norm_w[vi]);
+        float normed = bf16_to_f32(f32_to_bf16(out0 * s_orstd)) * nw;
+        float zv = bf16_to_f32(gdn_in[z_off + hv * 128 + vi]);
+        float sig_z = 1.0f / (1.0f + __expf(-zv));
+        float gate_z = use_sigmoid_gate ? sig_z : (zv * sig_z);
+        out_bf16[hv * 128 + vi] = f32_to_bf16(normed * gate_z);
+    }
+}
+
+extern "C" __global__ void gdn_recur_vconv_norm_reg32_t2(
+    const unsigned short* __restrict__ gdn_in,
+    unsigned short* __restrict__ conv_state,
+    unsigned short* __restrict__ save_conv_t0,
+    const unsigned short* __restrict__ conv_w,
+    const unsigned short* __restrict__ conv_b,
+    const float* __restrict__ gdn_qk_fp32,
+    const float* __restrict__ A_log,
+    const unsigned short* __restrict__ dt_bias,
+    const unsigned short* __restrict__ norm_w,
+    float* __restrict__ rec_state,
+    float* __restrict__ save_rec_t0,
+    unsigned short* __restrict__ out_bf16,
+    int gdn_in_stride, int num_k_heads, int num_v_heads, int state_len, int k_sz, int apply_silu,
+    int z_off, int b_off, int a_off, float norm_eps, int use_sigmoid_gate
+) {
+    int hv = blockIdx.x;
+    int rep = num_v_heads / num_k_heads;
+    int hk = hv / rep;
+    int tid = threadIdx.x;
+    int vi = tid & 127;
+    int ks = tid >> 7;
+    int key_dim = num_k_heads * 128;
+    int val_dim = num_v_heads * 128;
+
+    const unsigned short* g_t0 = gdn_in;
+    const unsigned short* g_t1 = gdn_in + gdn_in_stride;
+
+    __shared__ float sq0[128], sq1[128], sk0[128], sk1[128], s_v0[128], s_v1[128];
+    __shared__ float s_red[4][128], s_red2[4][128];
+    __shared__ float s_obuf[4];
+    __shared__ float s_orstd;
+
+    if (ks == 0) {
+        int v_ch = key_dim * 2 + hv * 128 + vi;
+        s_v0[vi] = gdn_conv1d_step_ch(conv_state, g_t0[v_ch], conv_w, conv_b, v_ch, state_len, k_sz, apply_silu);
+        if (save_conv_t0 != 0) {
+            unsigned short* vs = conv_state + (unsigned long long)v_ch * state_len;
+            unsigned short* vd = save_conv_t0 + (unsigned long long)v_ch * state_len;
+            for (int j = 0; j < state_len; ++j) vd[j] = vs[j];
+        }
+        s_v1[vi] = gdn_conv1d_step_ch(conv_state, g_t1[v_ch], conv_w, conv_b, v_ch, state_len, k_sz, apply_silu);
+        sq0[vi] = gdn_qk_fp32[hk * 128 + vi];
+        sq1[vi] = gdn_qk_fp32[key_dim + hk * 128 + vi];
+        sk0[vi] = gdn_qk_fp32[2 * key_dim + hk * 128 + vi];
+        sk1[vi] = gdn_qk_fp32[3 * key_dim + hk * 128 + vi];
+    }
+    __syncthreads();
+
+    float neg_exp_A = -__expf(A_log[hv]);
+    float dtb = bf16_to_f32(dt_bias[hv]);
+    float av0 = bf16_to_f32(g_t0[a_off + hv]) + dtb;
+    float sp0 = (av0 > 20.0f) ? av0 : __logf(1.0f + __expf(av0));
+    float d0 = __expf(neg_exp_A * sp0);
+    float bv0 = bf16_to_f32(g_t0[b_off + hv]);
+    float b0 = 1.0f / (1.0f + __expf(-bv0));
+
+    float av1 = bf16_to_f32(g_t1[a_off + hv]) + dtb;
+    float sp1 = (av1 > 20.0f) ? av1 : __logf(1.0f + __expf(av1));
+    float d1 = __expf(neg_exp_A * sp1);
+    float bv1 = bf16_to_f32(g_t1[b_off + hv]);
+    float b1 = 1.0f / (1.0f + __expf(-bv1));
+
+    float* st_h = rec_state + (unsigned long long)hv * 128 * 128;
+    float* sr0_h = (save_rec_t0 != 0) ? (save_rec_t0 + (unsigned long long)hv * 128 * 128) : 0;
+    int k_base = ks * 32;
+
+    float s_reg[32];
+    float p_kv0 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int ki = k_base + i;
+        float sv = st_h[ki * 128 + vi];
+        s_reg[i] = sv;
+        p_kv0 += sk0[ki] * (sv * d0);
+    }
+    s_red[ks][vi] = p_kv0;
+    __syncthreads();
+
+    float kv_mem0 = s_red[0][vi] + s_red[1][vi] + s_red[2][vi] + s_red[3][vi];
+    float delta0 = (s_v0[vi] - kv_mem0) * b0;
+
+    float p_out0 = 0.0f, p_kv1 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int ki = k_base + i;
+        float s0 = s_reg[i] * d0 + sk0[ki] * delta0;
+        s_reg[i] = s0;
+        if (sr0_h != 0) sr0_h[ki * 128 + vi] = s0;
+        p_out0 += sq0[ki] * s0;
+        p_kv1 += sk1[ki] * (s0 * d1);
+    }
+    s_red[ks][vi] = p_out0;
+    s_red2[ks][vi] = p_kv1;
+    __syncthreads();
+
+    float out0 = (ks == 0) ? (s_red[0][vi] + s_red[1][vi] + s_red[2][vi] + s_red[3][vi]) : 0.0f;
+    float kv_mem1 = s_red2[0][vi] + s_red2[1][vi] + s_red2[2][vi] + s_red2[3][vi];
+    float delta1 = (s_v1[vi] - kv_mem1) * b1;
+    __syncthreads();
+
+    float p_out1 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int ki = k_base + i;
+        float s1 = s_reg[i] * d1 + sk1[ki] * delta1;
+        st_h[ki * 128 + vi] = s1;
+        p_out1 += sq1[ki] * s1;
+    }
+    s_red[ks][vi] = p_out1;
+    __syncthreads();
+
+    float out1 = (ks == 0) ? (s_red[0][vi] + s_red[1][vi] + s_red[2][vi] + s_red[3][vi]) : 0.0f;
+    float nw = (ks == 0) ? bf16_to_f32(norm_w[vi]) : 0.0f;
+
+    float osq0 = out0 * out0;
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) osq0 += __shfl_down(osq0, off, 32);
+    if (ks == 0 && (vi & 31) == 0) s_obuf[vi >> 5] = osq0;
+    __syncthreads();
+    if (tid == 0) {
+        float ot = s_obuf[0] + s_obuf[1] + s_obuf[2] + s_obuf[3];
+        s_orstd = rsqrtf(ot / 128.0f + norm_eps);
+    }
+    __syncthreads();
+    if (ks == 0) {
+        float normed = bf16_to_f32(f32_to_bf16(out0 * s_orstd)) * nw;
+        float zv = bf16_to_f32(g_t0[z_off + hv * 128 + vi]);
+        float sig_z = 1.0f / (1.0f + __expf(-zv));
+        float gate_z = use_sigmoid_gate ? sig_z : (zv * sig_z);
+        out_bf16[hv * 128 + vi] = f32_to_bf16(normed * gate_z);
+    }
+    __syncthreads();
+
+    float osq1 = out1 * out1;
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) osq1 += __shfl_down(osq1, off, 32);
+    if (ks == 0 && (vi & 31) == 0) s_obuf[vi >> 5] = osq1;
+    __syncthreads();
+    if (tid == 0) {
+        float ot = s_obuf[0] + s_obuf[1] + s_obuf[2] + s_obuf[3];
+        s_orstd = rsqrtf(ot / 128.0f + norm_eps);
+    }
+    __syncthreads();
+    if (ks == 0) {
+        float normed = bf16_to_f32(f32_to_bf16(out1 * s_orstd)) * nw;
+        float zv = bf16_to_f32(g_t1[z_off + hv * 128 + vi]);
+        float sig_z = 1.0f / (1.0f + __expf(-zv));
+        float gate_z = use_sigmoid_gate ? sig_z : (zv * sig_z);
+        out_bf16[val_dim + hv * 128 + vi] = f32_to_bf16(normed * gate_z);
+    }
+}
+
+// =========================================================================
+// 43. Batched PHOTON Rollback Mask + Broadcast Add Utilities
+// =========================================================================
+extern "C" __global__ void photon_mask_exact_lw_batch(
+    const unsigned long long* __restrict__ lw_ptrs,
+    const int* __restrict__ slots,
+    int n_layers
+) {
+    int tid = threadIdx.x;
+    if (tid < n_layers) {
+        int s = slots[tid];
+        if (s >= 0) {
+            ((float*)lw_ptrs[tid])[s] = __int_as_float(0xFF800000u);
+        }
+    }
+}
+
+extern "C" __global__ void add_broadcast_bf16(
+    unsigned short* __restrict__ h,
+    const unsigned short* __restrict__ ep,
+    int T, int hc_c, int H
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * hc_c * H) return;
+    int t = idx / (hc_c * H);
+    int col = idx % H;
+    float v = bf16_to_f32(h[idx]) + bf16_to_f32(ep[t * H + col]);
+    h[idx] = f32_to_bf16(v);
+}
 """
 
 
@@ -5830,6 +6246,11 @@ class HipRuntime:
             "attn_photon_gqa_leaf_gate_t1",
             "router_softmax_topk_se_gate_t2_dedup",
             "moe_q3_sdot4_down_weighted_sum_t2_dedup",
+            "gdn_conv1d_qk_l2norm_multiT",
+            "gdn_recur_vconv_norm_reg32_t1",
+            "gdn_recur_vconv_norm_reg32_t2",
+            "photon_mask_exact_lw_batch",
+            "add_broadcast_bf16",
         ]
         self._num_kernels = len(kernel_names)
 
@@ -7192,8 +7613,7 @@ class HipRuntime:
         out_f: int, in_f: int, d_out: int, hc_count: int, inv_hc: float, has_inj: int = 1,
     ) -> None:
         n_chunks = in_f >> 5
-        lanes = 16 if n_chunks >= 32 else 8
-        rpb = 256 // lanes
+        rpb = 4 if (in_f >= 4096 and out_f <= 512) else (256 // (16 if n_chunks >= 32 else 8))
         p0, p1 = ctypes.c_void_p(qw.data_ptr()), ctypes.c_void_p(sm.data_ptr())
         p2, p3, p4 = ctypes.c_void_p(g_qx.data_ptr()), ctypes.c_void_p(g_csc.data_ptr()), ctypes.c_void_p(g_csum.data_ptr())
         p5, p6 = ctypes.c_void_p(out_da.data_ptr()), ctypes.c_void_p(out_inj.data_ptr() if out_inj is not None else 0)
@@ -7215,8 +7635,7 @@ class HipRuntime:
         out_f: int, in_f: int, d_out: int, hc_count: int, inv_hc: float, has_inj: int = 1,
     ) -> None:
         n_chunks = in_f >> 5
-        lanes = 16 if n_chunks >= 32 else 8
-        rpb = 256 // lanes
+        rpb = 4 if (in_f >= 4096 and out_f <= 512) else (256 // (16 if n_chunks >= 32 else 8))
         p0, p1 = ctypes.c_void_p(qw.data_ptr()), ctypes.c_void_p(sm.data_ptr())
         p2, p3, p4 = ctypes.c_void_p(g_qx.data_ptr()), ctypes.c_void_p(g_csc.data_ptr()), ctypes.c_void_p(g_csum.data_ptr())
         p5, p6 = ctypes.c_void_p(out_da.data_ptr()), ctypes.c_void_p(out_inj.data_ptr() if out_inj is not None else 0)
@@ -7340,6 +7759,97 @@ class HipRuntime:
         )
         self.hip.hipModuleLaunchKernel(
             self.funcs["argmax_reduce_blocks"], 1, 1, 1, 256, 1, 1, 0, self._stream(), args2, None
+        )
+
+    def launch_gdn_reg32(
+        self,
+        gdn_in: torch.Tensor,
+        conv_state: torch.Tensor,
+        save_conv_t0: Optional[torch.Tensor],
+        conv_w: torch.Tensor,
+        conv_b: Optional[torch.Tensor],
+        gdn_qk_fp32: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        norm_w: torch.Tensor,
+        rec_state: torch.Tensor,
+        save_rec_t0: Optional[torch.Tensor],
+        out_bf16: torch.Tensor,
+        T: int, num_k_heads: int, num_v_heads: int,
+        state_len: int, k_sz: int, apply_silu: bool,
+        z_off: int, b_off: int, a_off: int, norm_eps: float, use_sigmoid_gate: bool,
+    ) -> None:
+        stream = self._stream()
+        gdn_stride = int(gdn_in.shape[-1])
+        p_in = ctypes.c_void_p(gdn_in.data_ptr())
+        p_cs = ctypes.c_void_p(conv_state.data_ptr())
+        p_sc = ctypes.c_void_p(save_conv_t0.data_ptr() if save_conv_t0 is not None else 0)
+        p_cw = ctypes.c_void_p(conv_w.data_ptr())
+        p_cb = ctypes.c_void_p(conv_b.data_ptr() if conv_b is not None else 0)
+        p_qk = ctypes.c_void_p(gdn_qk_fp32.data_ptr())
+        aT, aGS = ctypes.c_int(T), ctypes.c_int(gdn_stride)
+        aKH, aKD = ctypes.c_int(num_k_heads), ctypes.c_int(128)
+        aSL, aKS, aAS = ctypes.c_int(state_len), ctypes.c_int(k_sz), ctypes.c_int(1 if apply_silu else 0)
+        args_qk = (ctypes.c_void_p * 13)(
+            ctypes.addressof(p_in), ctypes.addressof(p_cs), ctypes.addressof(p_sc),
+            ctypes.addressof(p_cw), ctypes.addressof(p_cb), ctypes.addressof(p_qk),
+            ctypes.addressof(aT), ctypes.addressof(aGS), ctypes.addressof(aKH), ctypes.addressof(aKD),
+            ctypes.addressof(aSL), ctypes.addressof(aKS), ctypes.addressof(aAS),
+        )
+        self.hip.hipModuleLaunchKernel(
+            self.funcs["gdn_conv1d_qk_l2norm_multiT"], num_k_heads, 1, 1, 128, 1, 1, 0, stream, args_qk, None
+        )
+
+        p_al = ctypes.c_void_p(A_log.data_ptr())
+        p_dt = ctypes.c_void_p(dt_bias.data_ptr())
+        p_nw = ctypes.c_void_p(norm_w.data_ptr())
+        p_rs = ctypes.c_void_p(rec_state.data_ptr())
+        p_sr = ctypes.c_void_p(save_rec_t0.data_ptr() if save_rec_t0 is not None else 0)
+        p_out = ctypes.c_void_p(out_bf16.data_ptr())
+        aVH = ctypes.c_int(num_v_heads)
+        aZO, aBO, aAO = ctypes.c_int(z_off), ctypes.c_int(b_off), ctypes.c_int(a_off)
+        aEps, aSig = ctypes.c_float(norm_eps), ctypes.c_int(1 if use_sigmoid_gate else 0)
+        if T == 1:
+            args_r = (ctypes.c_void_p * 20)(
+                ctypes.addressof(p_in), ctypes.addressof(p_cs), ctypes.addressof(p_cw), ctypes.addressof(p_cb),
+                ctypes.addressof(p_qk), ctypes.addressof(p_al), ctypes.addressof(p_dt), ctypes.addressof(p_nw),
+                ctypes.addressof(p_rs), ctypes.addressof(p_out),
+                ctypes.addressof(aKH), ctypes.addressof(aVH), ctypes.addressof(aSL), ctypes.addressof(aKS), ctypes.addressof(aAS),
+                ctypes.addressof(aZO), ctypes.addressof(aBO), ctypes.addressof(aAO), ctypes.addressof(aEps), ctypes.addressof(aSig),
+            )
+            self.hip.hipModuleLaunchKernel(
+                self.funcs["gdn_recur_vconv_norm_reg32_t1"], num_v_heads, 1, 1, 512, 1, 1, 0, stream, args_r, None
+            )
+        else:
+            args_r = (ctypes.c_void_p * 23)(
+                ctypes.addressof(p_in), ctypes.addressof(p_cs), ctypes.addressof(p_sc), ctypes.addressof(p_cw), ctypes.addressof(p_cb),
+                ctypes.addressof(p_qk), ctypes.addressof(p_al), ctypes.addressof(p_dt), ctypes.addressof(p_nw),
+                ctypes.addressof(p_rs), ctypes.addressof(p_sr), ctypes.addressof(p_out),
+                ctypes.addressof(aGS), ctypes.addressof(aKH), ctypes.addressof(aVH), ctypes.addressof(aSL), ctypes.addressof(aKS), ctypes.addressof(aAS),
+                ctypes.addressof(aZO), ctypes.addressof(aBO), ctypes.addressof(aAO), ctypes.addressof(aEps), ctypes.addressof(aSig),
+            )
+            self.hip.hipModuleLaunchKernel(
+                self.funcs["gdn_recur_vconv_norm_reg32_t2"], num_v_heads, 1, 1, 512, 1, 1, 0, stream, args_r, None
+            )
+
+    def launch_photon_mask_exact_lw_batch(self, lw_ptrs: torch.Tensor, slots: torch.Tensor, n_layers: int) -> None:
+        p0 = ctypes.c_void_p(lw_ptrs.data_ptr())
+        p1 = ctypes.c_void_p(slots.data_ptr())
+        aN = ctypes.c_int(n_layers)
+        args = (ctypes.c_void_p * 3)(ctypes.addressof(p0), ctypes.addressof(p1), ctypes.addressof(aN))
+        self.hip.hipModuleLaunchKernel(
+            self.funcs["photon_mask_exact_lw_batch"], 1, 1, 1, 32, 1, 1, 0, self._stream(), args, None
+        )
+
+    def launch_add_broadcast_bf16(self, h: torch.Tensor, ep: torch.Tensor, T: int, hc_c: int, H: int) -> None:
+        p0, p1 = ctypes.c_void_p(h.data_ptr()), ctypes.c_void_p(ep.data_ptr())
+        aT, aC, aH = ctypes.c_int(T), ctypes.c_int(hc_c), ctypes.c_int(H)
+        args = (ctypes.c_void_p * 5)(
+            ctypes.addressof(p0), ctypes.addressof(p1), ctypes.addressof(aT), ctypes.addressof(aC), ctypes.addressof(aH)
+        )
+        n_elem = T * hc_c * H
+        self.hip.hipModuleLaunchKernel(
+            self.funcs["add_broadcast_bf16"], (n_elem + 255) // 256, 1, 1, 256, 1, 1, 0, self._stream(), args, None
         )
 
 
@@ -8910,6 +9420,16 @@ class C_Q4FuncTable(ctypes.Structure):
         ("attn_photon_gqa_leaf_t1", ctypes.c_uint64),
         ("router_t2_dedup", ctypes.c_uint64),
         ("moe_dn_t2_dedup", ctypes.c_uint64),
+        ("hc_down_t1_pq", ctypes.c_uint64),
+        ("hc_down_t2_pq", ctypes.c_uint64),
+        ("gdn_qk_multiT", ctypes.c_uint64),
+        ("gdn_reg32_t1", ctypes.c_uint64),
+        ("gdn_reg32_t2", ctypes.c_uint64),
+        ("q4_gemv_multiT", ctypes.c_uint64),
+        ("add_broadcast_bf16", ctypes.c_uint64),
+        ("attn_exact_gqa_gate_t1", ctypes.c_uint64),
+        ("lm_indexed_argmax_t1", ctypes.c_uint64),
+        ("argmax_reduce_blocks", ctypes.c_uint64),
     ]
 
 
@@ -8953,6 +9473,7 @@ class C_Q4WorkspaceDesc(ctypes.Structure):
         ("fhc_up_sm", ctypes.c_uint64),
         ("lm_qw", ctypes.c_uint64),
         ("lm_sm", ctypes.c_uint64),
+        ("gdn_qk", ctypes.c_uint64),
         ("H", ctypes.c_int32),
         ("hc_c", ctypes.c_int32),
         ("f_d_out", ctypes.c_int32),
@@ -9078,6 +9599,114 @@ class C_Q4AttnDynDesc(ctypes.Structure):
     ]
 
 
+class C_Q4MtpDesc(ctypes.Structure):
+    _fields_ = [
+        ("norm_emb_p1", ctypes.c_uint64),
+        ("norm_hid_p1", ctypes.c_uint64),
+        ("fc_emb_qw", ctypes.c_uint64),
+        ("fc_emb_sm", ctypes.c_uint64),
+        ("fc_hid_qw", ctypes.c_uint64),
+        ("fc_hid_sm", ctypes.c_uint64),
+        ("ahc_nw", ctypes.c_uint64),
+        ("ahc_di_qw", ctypes.c_uint64),
+        ("ahc_di_sm", ctypes.c_uint64),
+        ("ahc_up_qw", ctypes.c_uint64),
+        ("ahc_up_sm", ctypes.c_uint64),
+        ("mhc_nw", ctypes.c_uint64),
+        ("mhc_di_qw", ctypes.c_uint64),
+        ("mhc_di_sm", ctypes.c_uint64),
+        ("mhc_up_qw", ctypes.c_uint64),
+        ("mhc_up_sm", ctypes.c_uint64),
+        ("fhc_nw", ctypes.c_uint64),
+        ("fhc_di_qw", ctypes.c_uint64),
+        ("fhc_di_sm", ctypes.c_uint64),
+        ("fhc_up_qw", ctypes.c_uint64),
+        ("fhc_up_sm", ctypes.c_uint64),
+        ("qkv_qw", ctypes.c_uint64),
+        ("qkv_sm", ctypes.c_uint64),
+        ("q_nw", ctypes.c_uint64),
+        ("k_nw", ctypes.c_uint64),
+        ("ao_qw", ctypes.c_uint64),
+        ("ao_sm", ctypes.c_uint64),
+        ("router_w8", ctypes.c_uint64),
+        ("router_sc", ctypes.c_uint64),
+        ("se_gu_qw", ctypes.c_uint64),
+        ("se_gu_sm", ctypes.c_uint64),
+        ("se_dn_qw", ctypes.c_uint64),
+        ("se_dn_sm", ctypes.c_uint64),
+        ("moe_gu_qw_ptrs", ctypes.c_uint64),
+        ("moe_gu_sm_ptrs", ctypes.c_uint64),
+        ("moe_dn_qw_ptrs", ctypes.c_uint64),
+        ("moe_dn_sm_ptrs", ctypes.c_uint64),
+        ("lm_qw", ctypes.c_uint64),
+        ("lm_sm", ctypes.c_uint64),
+        ("short_vocab_ids", ctypes.c_uint64),
+        ("en", ctypes.c_uint64),
+        ("ep", ctypes.c_uint64),
+        ("hn", ctypes.c_uint64),
+        ("h0", ctypes.c_uint64),
+        ("h1", ctypes.c_uint64),
+        ("hc_norm", ctypes.c_uint64),
+        ("hc_da", ctypes.c_uint64),
+        ("hc_inj", ctypes.c_uint64),
+        ("hc_mix", ctypes.c_uint64),
+        ("qkv", ctypes.c_uint64),
+        ("q_rot", ctypes.c_uint64),
+        ("k_rot", ctypes.c_uint64),
+        ("attn_gated", ctypes.c_uint64),
+        ("blk_out", ctypes.c_uint64),
+        ("router", ctypes.c_uint64),
+        ("topk_i", ctypes.c_uint64),
+        ("topk_w", ctypes.c_uint64),
+        ("se_gate", ctypes.c_uint64),
+        ("se_act", ctypes.c_uint64),
+        ("se_out", ctypes.c_uint64),
+        ("moe_act", ctypes.c_uint64),
+        ("moe_out", ctypes.c_uint64),
+        ("fhc_norm", ctypes.c_uint64),
+        ("fhc_da", ctypes.c_uint64),
+        ("fhc_mix", ctypes.c_uint64),
+        ("pq_qx", ctypes.c_uint64),
+        ("pq_csc", ctypes.c_uint64),
+        ("pq_csum", ctypes.c_uint64),
+        ("dedup_slots", ctypes.c_uint64),
+        ("dedup_c0", ctypes.c_uint64),
+        ("dedup_c1", ctypes.c_uint64),
+        ("dedup_nu", ctypes.c_uint64),
+        ("lm_blk_val", ctypes.c_uint64),
+        ("lm_blk_idx", ctypes.c_uint64),
+        ("lm_out_tok", ctypes.c_uint64),
+        ("H", ctypes.c_int32),
+        ("hc_c", ctypes.c_int32),
+        ("d_out", ctypes.c_int32),
+        ("ahc_di_out_f", ctypes.c_int32),
+        ("mhc_di_out_f", ctypes.c_int32),
+        ("f_d_out", ctypes.c_int32),
+        ("nqh", ctypes.c_int32),
+        ("nkvh", ctypes.c_int32),
+        ("hd", ctypes.c_int32),
+        ("q_out", ctypes.c_int32),
+        ("k_out", ctypes.c_int32),
+        ("qkv_stride", ctypes.c_int32),
+        ("rotary_dim", ctypes.c_int32),
+        ("n_exp", ctypes.c_int32),
+        ("k_eff", ctypes.c_int32),
+        ("norm_topk", ctypes.c_int32),
+        ("se_i", ctypes.c_int32),
+        ("moe_i", ctypes.c_int32),
+        ("pre_fc_eps", ctypes.c_float),
+        ("ahc_eps", ctypes.c_float),
+        ("ahc_inv_hc", ctypes.c_float),
+        ("mhc_eps", ctypes.c_float),
+        ("mhc_inv_hc", ctypes.c_float),
+        ("f_eps", ctypes.c_float),
+        ("f_inv_hc", ctypes.c_float),
+        ("qk_eps", ctypes.c_float),
+        ("scaling", ctypes.c_float),
+        ("pad1", ctypes.c_float),
+    ]
+
+
 class HipNativeDispatcher:
     """
     C99 ネイティブ HIP カーネルディスパッチャ (`qwen4_hip_dispatch.c` -> MSVC DLL).
@@ -9135,13 +9764,14 @@ class HipNativeDispatcher:
         dll = ctypes.CDLL(dll_path)
         dll.q4_dispatch_sizeof_check.argtypes = [ctypes.POINTER(ctypes.c_int32)]
         dll.q4_dispatch_sizeof_check.restype = ctypes.c_int
-        sizes = (ctypes.c_int32 * 4)()
+        sizes = (ctypes.c_int32 * 5)()
         dll.q4_dispatch_sizeof_check(sizes)
         exp_sizes = [
             ctypes.sizeof(C_Q4FuncTable),
             ctypes.sizeof(C_Q4WorkspaceDesc),
             ctypes.sizeof(C_Q4LayerDesc),
             ctypes.sizeof(C_Q4AttnDynDesc),
+            ctypes.sizeof(C_Q4MtpDesc),
         ]
         if list(sizes) != exp_sizes:
             raise RuntimeError(f"C struct sizeof mismatch: C={list(sizes)} vs Py={exp_sizes}")
@@ -9166,24 +9796,35 @@ class HipNativeDispatcher:
             ctypes.c_int32,                     # run_final
         ]
         dll.q4_dispatch_layers.restype = ctypes.c_int
+        dll.q4_dispatch_mtp_step.argtypes = [
+            ctypes.c_uint64,                    # hip_launch_fn_ptr
+            ctypes.c_uint64,                    # stream_ptr
+            ctypes.POINTER(C_Q4FuncTable),      # fn
+            ctypes.POINTER(C_Q4MtpDesc),        # mtp
+            ctypes.c_uint64,                    # h4_in_ptr
+            ctypes.c_uint64,                    # emb_ptr
+            ctypes.c_uint64,                    # cos_ptr
+            ctypes.c_uint64,                    # sin_ptr
+            ctypes.c_uint64,                    # kv_k_ptr
+            ctypes.c_uint64,                    # kv_v_ptr
+            ctypes.c_int32,                     # kv_cap
+            ctypes.c_int32,                     # kv_len_before
+            ctypes.c_int32,                     # short_vocab_active_len
+            ctypes.c_int32,                     # T
+        ]
+        dll.q4_dispatch_mtp_step.restype = ctypes.c_int
         cls._dll_cache[dll_path] = dll
         return dll
 
-    def __init__(self, runner: "HipFastT1Runner", cache_dir: Optional[str] = None) -> None:
-        self.dll = self._load_or_build_dll(cache_dir=cache_dir)
-        hip_rt = runner.hip
-        launch_fn = hip_rt.hip.hipModuleLaunchKernel
-        self.launch_fn_ptr = int(ctypes.cast(launch_fn, ctypes.c_void_p).value or 0)
-        if not self.launch_fn_ptr:
-            raise RuntimeError("Failed to resolve hipModuleLaunchKernel function pointer")
-
+    @staticmethod
+    def build_func_table(hip_rt: "HipRuntime") -> C_Q4FuncTable:
         def _f(name: str) -> int:
             val = hip_rt.funcs[name].value
             if not val:
                 raise RuntimeError(f"Missing HIP function handle for {name}")
             return int(val)
 
-        self.fn_table = C_Q4FuncTable(
+        return C_Q4FuncTable(
             hc_group_rmsnorm=_f("hc_group_rmsnorm_bf16"),
             quantize_pq=_f("quantize_bf16_g32_global"),
             hc_down_t1=_f("hc_q4_down_silu_inj_t1"),
@@ -9224,7 +9865,27 @@ class HipNativeDispatcher:
             attn_photon_gqa_leaf_t1=_f("attn_photon_gqa_leaf_gate_t1"),
             router_t2_dedup=_f("router_softmax_topk_se_gate_t2_dedup"),
             moe_dn_t2_dedup=_f("moe_q3_sdot4_down_weighted_sum_t2_dedup"),
+            hc_down_t1_pq=_f("hc_q4_down_silu_inj_t1_pq"),
+            hc_down_t2_pq=_f("hc_q4_down_silu_inj_t2_pq"),
+            gdn_qk_multiT=_f("gdn_conv1d_qk_l2norm_multiT"),
+            gdn_reg32_t1=_f("gdn_recur_vconv_norm_reg32_t1"),
+            gdn_reg32_t2=_f("gdn_recur_vconv_norm_reg32_t2"),
+            q4_gemv_multiT=_f("q4_sdot4_gemv_multiT"),
+            add_broadcast_bf16=_f("add_broadcast_bf16"),
+            attn_exact_gqa_gate_t1=_f("attn_exact_gqa_gate_t1"),
+            lm_indexed_argmax_t1=_f("q4_g32_gemv_indexed_argmax_t1"),
+            argmax_reduce_blocks=_f("argmax_reduce_blocks"),
         )
+
+    def __init__(self, runner: "HipFastT1Runner", cache_dir: Optional[str] = None) -> None:
+        self.dll = self._load_or_build_dll(cache_dir=cache_dir)
+        hip_rt = runner.hip
+        launch_fn = hip_rt.hip.hipModuleLaunchKernel
+        self.launch_fn_ptr = int(ctypes.cast(launch_fn, ctypes.c_void_p).value or 0)
+        if not self.launch_fn_ptr:
+            raise RuntimeError("Failed to resolve hipModuleLaunchKernel function pointer")
+
+        self.fn_table = self.build_func_table(hip_rt)
 
         fn_w, _fdi_q4, fdi_a, fdi_b, f_d_out, _fup_q4, fup_a, fup_b, f_eps, f_inv = runner._final_hc
         first_attn = next((e["attn"] for e in runner._layers if not e["is_lin"]), None)
@@ -9271,6 +9932,7 @@ class HipNativeDispatcher:
             fhc_up_sm=fup_b.data_ptr(),
             lm_qw=runner.lm_head.qw.data_ptr(),
             lm_sm=runner.lm_head.sm.data_ptr(),
+            gdn_qk=(runner._ws_gdn_qk.data_ptr() if runner._ws_gdn_qk is not None else 0),
             H=runner.H,
             hc_c=runner.hc_count,
             f_d_out=f_d_out,
@@ -9415,12 +10077,15 @@ class HipNativeDispatcher:
         self, runner: "HipFastT1Runner", past_cache, T: int, update_gdn_count: bool
     ) -> None:
         self.sync_gdn_state_len(runner, past_cache)
+        has_layers = hasattr(past_cache, "layers")
+        if update_gdn_count and has_layers:
+            runner._defer_gdn_len(past_cache, 1)
         for gi, l_idx in enumerate(self._gdn_layers):
             cs = past_cache.get_conv_state(l_idx, state_idx=0)
             rs = past_cache.get_recurrent_state(l_idx, state_idx=0)
             self.gdn_conv_ptrs[gi] = cs.data_ptr()
             self.gdn_rec_ptrs[gi] = rs.data_ptr()
-            if update_gdn_count:
+            if update_gdn_count and not has_layers:
                 past_cache.increase_count(l_idx, 0)
             if T == 2:
                 self.gdn_sc0_ptrs[gi] = runner._gdn_conv_save[gi][0].data_ptr()
@@ -9570,6 +10235,7 @@ class HipFastT1Runner:
         # Pre-resolve all 40 layers into flat tuples (zero getattr / isinstance during decode!)
         self._layers: List[Dict[str, Any]] = []
         max_gdn_in = 0
+        max_gdn_k_heads = 0
         max_attn_qkv = 0
         max_attn_nkvh = 0
         max_se_i = 0
@@ -9691,6 +10357,7 @@ class HipFastT1Runner:
                 vh = int(g.value_dim // g.head_v_dim)
                 kd = int(g.head_k_dim)
                 vd = int(g.head_v_dim)
+                max_gdn_k_heads = max(max_gdn_k_heads, kh)
                 can_fuse_cr = (len(splits_t) == 4 and kd == vd and kd <= 128 and ((vh // kh) * vd) <= 256)
                 z_off = int(splits_t[0]) if len(splits_t) >= 4 else 0
                 b_off = z_off + int(splits_t[1]) if len(splits_t) >= 4 else 0
@@ -9821,6 +10488,7 @@ class HipFastT1Runner:
         d = gpu_device
         bf = torch.bfloat16
         hc_H = self.hc_count * self.H
+        self.hc_H = hc_H
         d_out_hc = self._layers[0]["ahc"][4]
         max_vt = 3
         self.max_verify_t = max_vt
@@ -9849,6 +10517,7 @@ class HipFastT1Runner:
         self._ws_gdn_in_buf = torch.empty((max_vt, max(1, max_gdn_in)), dtype=bf, device=d)
         self._ws_gdn_qkv_buf = torch.empty((max_vt, 8192), dtype=bf, device=d)
         self._ws_gdn_core_buf = torch.empty((max_vt, 4096), dtype=bf, device=d)
+        self._ws_gdn_qk = torch.empty((4, max(1, max_gdn_k_heads) * 128), dtype=torch.float32, device=d) if max_gdn_k_heads > 0 else None
         self._ws_blk_out_buf = torch.empty((max_vt, self.H), dtype=bf, device=d)
         self._ws_attn_qkv_buf = torch.empty((max_vt, max(1, max_attn_qkv)), dtype=bf, device=d)
         self.ws_gdn_in = self._ws_gdn_in_buf[:1]
@@ -9957,6 +10626,13 @@ class HipFastT1Runner:
         self._attn_pcaches: List[Tuple[Any, int]] = [
             (e["attn"][16], e["attn"][6]) for e in self._layers if not e["is_lin"]
         ]
+        self._pending_gdn_len_delta: int = 0
+        self._pending_gdn_past_cache: Any = None
+        n_attn_rb = max(1, len(self._attn_pcaches))
+        self._rb_lw_ptrs_pin = torch.empty((n_attn_rb,), dtype=torch.int64, pin_memory=True)
+        self._rb_slots_pin = torch.empty((n_attn_rb,), dtype=torch.int32, pin_memory=True)
+        self._rb_lw_ptrs_gpu = torch.empty((n_attn_rb,), dtype=torch.int64, device=d)
+        self._rb_slots_gpu = torch.empty((n_attn_rb,), dtype=torch.int32, device=d)
 
         self._c_disp: Optional[HipNativeDispatcher] = None
         can_c_disp = (
@@ -10117,9 +10793,19 @@ class HipFastT1Runner:
         if not already_normed:
             hip.launch_hc_group_rmsnorm(h_in, norm_w, self.ws_hc_norm, self.hc_count, self.H, eps)
         if di_q4 and up_q4:
-            hip.launch_hc_q4_down_silu_inj_t1(
-                di_a, di_b, self.ws_hc_norm, self.ws_hc_da, self.ws_hc_inj, d_out, self.hc_count, inv_hc, has_inj=1
-            )
+            di_out_f = int(di_a.shape[0])
+            if self.hc_H >= 4096 and di_out_f <= 512:
+                hip.launch_quantize_bf16_g32(
+                    self.ws_hc_norm, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum, 1, self.hc_H
+                )
+                hip.launch_hc_q4_down_silu_inj_t1_pq(
+                    di_a, di_b, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum,
+                    self.ws_hc_da, self.ws_hc_inj, di_out_f, self.hc_H, d_out, self.hc_count, inv_hc, has_inj=1,
+                )
+            else:
+                hip.launch_hc_q4_down_silu_inj_t1(
+                    di_a, di_b, self.ws_hc_norm, self.ws_hc_da, self.ws_hc_inj, d_out, self.hc_count, inv_hc, has_inj=1
+                )
             hip.launch_hc_q4_up_sigmoid_mix_t1(
                 up_a, up_b, self.ws_hc_da, self.ws_hc_norm, self.ws_hc_mix, self.hc_count, self.H, d_out
             )
@@ -10233,6 +10919,9 @@ class HipFastT1Runner:
             return self.ws_logits
 
         # 3. Direct 40-layer loop (zero nn.Module.__call__, zero torch.empty!)
+        has_layers_pc = (past_cache is not None) and hasattr(past_cache, "layers")
+        if has_layers_pc and self._gdn_layer_indices:
+            self._defer_gdn_len(past_cache, 1)
         normed_ready = False
         for li, lay in enumerate(self._layers):
             ple_fast = lay["ple_fast"]
@@ -10289,16 +10978,25 @@ class HipFastT1Runner:
                 ) = lay["gdn"]
                 self._gemv(gin_q4, gin_a, gin_b, self.ws_hc_mix, self.ws_gdn_in)
                 conv_state = past_cache.get_conv_state(l_idx, state_idx=0)
-                past_cache.increase_count(l_idx, 0)
+                if not has_layers_pc:
+                    past_cache.increase_count(l_idx, 0)
                 rec_state = past_cache.get_recurrent_state(l_idx, state_idx=0)
                 if can_fuse_cr and conv_state is not None:
-                    hip.launch_gdn_conv1d_recurrence_gated_norm_t1(
-                        self.ws_gdn_in, conv_state, conv_w, conv_b,
-                        A_log, dt_bias, norm_w, rec_state, self.ws_gdn_core,
-                        k_heads, v_heads, k_dim, v_dim,
-                        conv_state.shape[2], conv_w.shape[1], apply_silu,
-                        z_off, b_off, a_off, norm_eps, use_sig,
-                    )
+                    if k_dim == 128 and v_dim == 128 and self._ws_gdn_qk is not None:
+                        hip.launch_gdn_reg32(
+                            self.ws_gdn_in, conv_state, None, conv_w, conv_b, self._ws_gdn_qk,
+                            A_log, dt_bias, norm_w, rec_state, None, self.ws_gdn_core,
+                            1, k_heads, v_heads, conv_state.shape[2], conv_w.shape[1], apply_silu,
+                            z_off, b_off, a_off, norm_eps, use_sig,
+                        )
+                    else:
+                        hip.launch_gdn_conv1d_recurrence_gated_norm_t1(
+                            self.ws_gdn_in, conv_state, conv_w, conv_b,
+                            A_log, dt_bias, norm_w, rec_state, self.ws_gdn_core,
+                            k_heads, v_heads, k_dim, v_dim,
+                            conv_state.shape[2], conv_w.shape[1], apply_silu,
+                            z_off, b_off, a_off, norm_eps, use_sig,
+                        )
                 else:
                     qkv_raw, z_out, b_raw, a_raw = self.ws_gdn_in.split(splits, dim=-1)
                     hip.launch_gdn_conv1d_t1(
@@ -10411,9 +11109,18 @@ class HipFastT1Runner:
         if not normed_ready:
             hip.launch_hc_group_rmsnorm(h_cur, fn_w, self.ws_hc_norm, hc_c, H, f_eps)
         if fdi_q4 and fup_q4:
-            hip.launch_hc_q4_down_silu_inj_t1(
-                fdi_a, fdi_b, self.ws_hc_norm, self.ws_hc_da, None, f_d_out, hc_c, f_inv, has_inj=0
-            )
+            if self.hc_H >= 4096 and f_d_out <= 512:
+                hip.launch_quantize_bf16_g32(
+                    self.ws_hc_norm, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum, 1, self.hc_H
+                )
+                hip.launch_hc_q4_down_silu_inj_t1_pq(
+                    fdi_a, fdi_b, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum,
+                    self.ws_hc_da, None, f_d_out, self.hc_H, f_d_out, hc_c, f_inv, has_inj=0,
+                )
+            else:
+                hip.launch_hc_q4_down_silu_inj_t1(
+                    fdi_a, fdi_b, self.ws_hc_norm, self.ws_hc_da, None, f_d_out, hc_c, f_inv, has_inj=0
+                )
             hip.launch_hc_q4_up_sigmoid_mix_t1(
                 fup_a, fup_b, self.ws_hc_da, self.ws_hc_norm, self.ws_hc_mix, hc_c, H, f_d_out
             )
@@ -10517,16 +11224,32 @@ class HipFastT1Runner:
         if not already_normed:
             hip.launch_hc_group_rmsnorm(h_in, norm_w, norm_v, self.hc_count, self.H, eps)
         if T == 2 and di_q4 and up_q4:
-            hip.launch_hc_q4_down_silu_inj_t2(
-                di_a, di_b, norm_v, da_v, inj_v, d_out, self.hc_count, inv_hc, has_inj=1
-            )
+            di_out_f = int(di_a.shape[0])
+            if self.hc_H >= 4096 and di_out_f <= 512:
+                hip.launch_quantize_bf16_g32(norm_v, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum, 2, self.hc_H)
+                hip.launch_hc_q4_down_silu_inj_t2_pq(
+                    di_a, di_b, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum,
+                    da_v, inj_v, di_out_f, self.hc_H, d_out, self.hc_count, inv_hc, has_inj=1,
+                )
+            else:
+                hip.launch_hc_q4_down_silu_inj_t2(
+                    di_a, di_b, norm_v, da_v, inj_v, d_out, self.hc_count, inv_hc, has_inj=1
+                )
             hip.launch_hc_q4_up_sigmoid_mix_t2(
                 up_a, up_b, da_v, norm_v, mix_v, self.hc_count, self.H, d_out
             )
         elif T == 1 and di_q4 and up_q4:
-            hip.launch_hc_q4_down_silu_inj_t1(
-                di_a, di_b, norm_v, da_v, inj_v, d_out, self.hc_count, inv_hc, has_inj=1
-            )
+            di_out_f = int(di_a.shape[0])
+            if self.hc_H >= 4096 and di_out_f <= 512:
+                hip.launch_quantize_bf16_g32(norm_v, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum, 1, self.hc_H)
+                hip.launch_hc_q4_down_silu_inj_t1_pq(
+                    di_a, di_b, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum,
+                    da_v, inj_v, di_out_f, self.hc_H, d_out, self.hc_count, inv_hc, has_inj=1,
+                )
+            else:
+                hip.launch_hc_q4_down_silu_inj_t1(
+                    di_a, di_b, norm_v, da_v, inj_v, d_out, self.hc_count, inv_hc, has_inj=1
+                )
             hip.launch_hc_q4_up_sigmoid_mix_t1(
                 up_a, up_b, da_v, norm_v, mix_v, self.hc_count, self.H, d_out
             )
@@ -10733,7 +11456,14 @@ class HipFastT1Runner:
                 sr0 = self._gdn_rec_save[gdn_save_i][0] if (T >= 2 and self._gdn_rec_save is not None) else None
                 sr1 = self._gdn_rec_save[gdn_save_i][1] if (T >= 3 and self._gdn_rec_save is not None) else None
                 if can_fuse_cr and conv_state is not None and rec_state is not None:
-                    if T == 1:
+                    if T in (1, 2) and k_dim == 128 and v_dim == 128 and self._ws_gdn_qk is not None:
+                        hip.launch_gdn_reg32(
+                            gdn_in_v, conv_state, (sc0 if T == 2 else None), conv_w, conv_b, self._ws_gdn_qk,
+                            A_log, dt_bias, norm_w, rec_state, (sr0 if T == 2 else None), gdn_core_v,
+                            T, k_heads, v_heads, conv_state.shape[2], conv_w.shape[1], apply_silu,
+                            z_off, b_off, a_off, norm_eps, use_sig,
+                        )
+                    elif T == 1:
                         hip.launch_gdn_conv1d_recurrence_gated_norm_t1(
                             gdn_in_v, conv_state, conv_w, conv_b, A_log, dt_bias, norm_w, rec_state, gdn_core_v,
                             k_heads, v_heads, k_dim, v_dim, conv_state.shape[2], conv_w.shape[1], apply_silu,
@@ -10897,10 +11627,24 @@ class HipFastT1Runner:
             hip.launch_hc_group_rmsnorm(h_cur, fn_w, norm_v, hc_c, H, f_eps)
         da_v = self._ws_hc_da_buf[:T]
         if T == 2 and fdi_q4 and fup_q4:
-            hip.launch_hc_q4_down_silu_inj_t2(fdi_a, fdi_b, norm_v, da_v, None, f_d_out, hc_c, f_inv, has_inj=0)
+            if self.hc_H >= 4096 and f_d_out <= 512:
+                hip.launch_quantize_bf16_g32(norm_v, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum, 2, self.hc_H)
+                hip.launch_hc_q4_down_silu_inj_t2_pq(
+                    fdi_a, fdi_b, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum,
+                    da_v, None, f_d_out, self.hc_H, f_d_out, hc_c, f_inv, has_inj=0,
+                )
+            else:
+                hip.launch_hc_q4_down_silu_inj_t2(fdi_a, fdi_b, norm_v, da_v, None, f_d_out, hc_c, f_inv, has_inj=0)
             hip.launch_hc_q4_up_sigmoid_mix_t2(fup_a, fup_b, da_v, norm_v, mix_v, hc_c, H, f_d_out)
         elif T == 1 and fdi_q4 and fup_q4:
-            hip.launch_hc_q4_down_silu_inj_t1(fdi_a, fdi_b, norm_v, da_v, None, f_d_out, hc_c, f_inv, has_inj=0)
+            if self.hc_H >= 4096 and f_d_out <= 512:
+                hip.launch_quantize_bf16_g32(norm_v, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum, 1, self.hc_H)
+                hip.launch_hc_q4_down_silu_inj_t1_pq(
+                    fdi_a, fdi_b, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum,
+                    da_v, None, f_d_out, self.hc_H, f_d_out, hc_c, f_inv, has_inj=0,
+                )
+            else:
+                hip.launch_hc_q4_down_silu_inj_t1(fdi_a, fdi_b, norm_v, da_v, None, f_d_out, hc_c, f_inv, has_inj=0)
             hip.launch_hc_q4_up_sigmoid_mix_t1(fup_a, fup_b, da_v, norm_v, mix_v, hc_c, H, f_d_out)
         else:
             fdi_v = self._ws_fhc_di_buf[:T]
@@ -10923,6 +11667,70 @@ class HipFastT1Runner:
             hip.launch_int8_gemv(self.lm_head.w_int8, self.lm_head.row_scale, mix_v, logits_v)
         return logits_v, (self.ws_h4_out[:T] if return_h4 else None)
 
+    def _defer_gdn_len(self, past_cache, delta: int) -> None:
+        if delta <= 0 or past_cache is None:
+            return
+        if self._pending_gdn_past_cache is not None and self._pending_gdn_past_cache is not past_cache:
+            self.flush_pending_gdn_len()
+        self._pending_gdn_past_cache = past_cache
+        self._pending_gdn_len_delta += int(delta)
+
+    @torch.no_grad()
+    def flush_pending_gdn_len(self) -> None:
+        delta = self._pending_gdn_len_delta
+        pc = self._pending_gdn_past_cache
+        self._pending_gdn_len_delta = 0
+        self._pending_gdn_past_cache = None
+        if delta <= 0 or pc is None:
+            return
+        if hasattr(pc, "layers"):
+            for l_idx in self._gdn_layer_indices:
+                pc.layers[l_idx].cumulative_length_linear.add_(delta)
+        else:
+            for l_idx in self._gdn_layer_indices:
+                for _ in range(delta):
+                    pc.increase_count(l_idx, 0)
+
+    @torch.no_grad()
+    def rollback_photon_caches(self, hooked_layers, hop_snaps, n_keep: int) -> None:
+        if not hooked_layers:
+            return
+        batch_n = 0
+        lw_pin = self._rb_lw_ptrs_pin
+        sl_pin = self._rb_slots_pin
+        max_b = min(int(lw_pin.numel()), 32)
+        fallback_list: List[Tuple[Any, Any]] = []
+        for m, snap in zip(hooked_layers, hop_snaps):
+            pc = m._fast_photon_cache
+            added = pc.total_tokens_seen - snap.total_tokens_seen
+            num_rejected = added - n_keep
+            if num_rejected <= 0:
+                pc._active_snapshot = None
+                continue
+            if (
+                num_rejected == 1
+                and not snap.flushed
+                and pc.sink_len == snap.sink_len
+                and batch_n < max_b
+            ):
+                pc._active_snapshot = None
+                new_recent_len = pc.recent_len - 1
+                slot = pc.cfg.sink_tokens + ((pc.recent_head + new_recent_len) % pc.recent_cap)
+                pc.recent_len = new_recent_len
+                pc.total_tokens_seen -= 1
+                ptr = int(pc._exact_lw.data_ptr())
+                lw_pin[batch_n] = (ptr - 0x10000000000000000) if ptr >= 0x8000000000000000 else ptr
+                sl_pin[batch_n] = int(slot)
+                batch_n += 1
+            else:
+                fallback_list.append((pc, snap))
+        if batch_n > 0:
+            self._rb_lw_ptrs_gpu[:batch_n].copy_(lw_pin[:batch_n], non_blocking=True)
+            self._rb_slots_gpu[:batch_n].copy_(sl_pin[:batch_n], non_blocking=True)
+            self.hip.launch_photon_mask_exact_lw_batch(self._rb_lw_ptrs_gpu, self._rb_slots_gpu, batch_n)
+        for pc, snap in fallback_list:
+            pc.rollback(snap, num_accepted=n_keep)
+
     @torch.no_grad()
     def commit_or_rollback(self, past_cache, n_keep: int, verify_len: int) -> None:
         """
@@ -10935,11 +11743,12 @@ class HipFastT1Runner:
         rollback_needed = (n_keep < verify_len)
         save_idx = n_keep - 1
 
-        for gi, l_idx in enumerate(self._gdn_layer_indices):
-            if has_layers:
-                lay_c = past_cache.layers[l_idx]
-                lay_c.cumulative_length_linear.add_(n_keep)
-                if rollback_needed and self._gdn_rec_save is not None and self._gdn_conv_save is not None:
+        if has_layers:
+            if self._gdn_layer_indices:
+                self._defer_gdn_len(past_cache, n_keep)
+            if rollback_needed and self._gdn_rec_save is not None and self._gdn_conv_save is not None:
+                for gi, l_idx in enumerate(self._gdn_layer_indices):
+                    lay_c = past_cache.layers[l_idx]
                     cur_rs = lay_c.recurrent_states[0]
                     sav_rs = self._gdn_rec_save[gi][save_idx]
                     if cur_rs is not None and sav_rs.numel() == cur_rs.numel():
@@ -10950,7 +11759,8 @@ class HipFastT1Runner:
                     if cur_cs is not None and sav_cs.numel() == cur_cs.numel():
                         lay_c.conv_states[0] = sav_cs
                         self._gdn_conv_save[gi][save_idx] = cur_cs
-            else:
+        else:
+            for gi, l_idx in enumerate(self._gdn_layer_indices):
                 for _ in range(n_keep):
                     past_cache.increase_count(l_idx, 0)
                 if rollback_needed and self._gdn_rec_save is not None and self._gdn_conv_save is not None:
@@ -11280,6 +12090,138 @@ class HipFastMTPRunner:
                 self._ws_lm_blk_idx = torch.empty((max_blk_lm,), dtype=torch.int32, device=d)
                 self._ws_lm_out_tok = torch.empty((1,), dtype=torch.int32, device=d)
 
+        max_pq_in = max(self.hc_H, self.H, 4096)
+        self._ws_pq_qx = torch.empty((self.max_t, max_pq_in), dtype=torch.int8, device=d)
+        self._ws_pq_csc = torch.empty((self.max_t, max_pq_in // 32), dtype=torch.float32, device=d)
+        self._ws_pq_csum = torch.empty((self.max_t, max_pq_in // 32), dtype=torch.float32, device=d)
+
+        self._c_mtp_dll: Any = None
+        self._c_mtp_launch_ptr: int = 0
+        self._c_mtp_fn_table: Optional[C_Q4FuncTable] = None
+        self._c_mtp_desc: Optional[C_Q4MtpDesc] = None
+        can_c_mtp = (
+            self.lm_is_q4
+            and (self._short_vocab_gpu is not None)
+            and (not is_q3_strata)
+            and self._fc_emb[0] and self._fc_hid[0]
+            and self._ahc[1] and self._ahc[5]
+            and self._mhc[1] and self._mhc[5]
+            and self._fhc[1] and self._fhc[5]
+            and self._attn[0] and self._attn[13]
+            and self._mlp[5] and self._mlp[8]
+            and (int(r_lin.w_int8.shape[0]) <= 512)
+            and (self.H >= 1024 and (self.H % 256 == 0))
+        )
+        if can_c_mtp:
+            self._c_mtp_dll = HipNativeDispatcher._load_or_build_dll()
+            self._c_mtp_launch_ptr = int(ctypes.cast(self.hip.hip.hipModuleLaunchKernel, ctypes.c_void_p).value or 0)
+            self._c_mtp_fn_table = HipNativeDispatcher.build_func_table(self.hip)
+            self._c_mtp_desc = C_Q4MtpDesc(
+                norm_emb_p1=self._norm_emb_p1.data_ptr(),
+                norm_hid_p1=self._norm_hid_p1.data_ptr(),
+                fc_emb_qw=self._fc_emb[1].data_ptr(),
+                fc_emb_sm=self._fc_emb[2].data_ptr(),
+                fc_hid_qw=self._fc_hid[1].data_ptr(),
+                fc_hid_sm=self._fc_hid[2].data_ptr(),
+                ahc_nw=self._ahc[0].data_ptr(),
+                ahc_di_qw=self._ahc[2].data_ptr(),
+                ahc_di_sm=self._ahc[3].data_ptr(),
+                ahc_up_qw=self._ahc[6].data_ptr(),
+                ahc_up_sm=self._ahc[7].data_ptr(),
+                mhc_nw=self._mhc[0].data_ptr(),
+                mhc_di_qw=self._mhc[2].data_ptr(),
+                mhc_di_sm=self._mhc[3].data_ptr(),
+                mhc_up_qw=self._mhc[6].data_ptr(),
+                mhc_up_sm=self._mhc[7].data_ptr(),
+                fhc_nw=self._fhc[0].data_ptr(),
+                fhc_di_qw=self._fhc[2].data_ptr(),
+                fhc_di_sm=self._fhc[3].data_ptr(),
+                fhc_up_qw=self._fhc[6].data_ptr(),
+                fhc_up_sm=self._fhc[7].data_ptr(),
+                qkv_qw=self._attn[1].data_ptr(),
+                qkv_sm=self._attn[2].data_ptr(),
+                q_nw=self._attn[10].data_ptr(),
+                k_nw=self._attn[11].data_ptr(),
+                ao_qw=self._attn[14].data_ptr(),
+                ao_sm=self._attn[15].data_ptr(),
+                router_w8=self._mlp[0].data_ptr(),
+                router_sc=self._mlp[1].data_ptr(),
+                se_gu_qw=self._mlp[6].data_ptr(),
+                se_gu_sm=self._mlp[7].data_ptr(),
+                se_dn_qw=self._mlp[9].data_ptr(),
+                se_dn_sm=self._mlp[10].data_ptr(),
+                moe_gu_qw_ptrs=exps._gu_qw_ptrs.data_ptr(),
+                moe_gu_sm_ptrs=exps._gu_sm_ptrs.data_ptr(),
+                moe_dn_qw_ptrs=exps._dn_qw_ptrs.data_ptr(),
+                moe_dn_sm_ptrs=exps._dn_sm_ptrs.data_ptr(),
+                lm_qw=self.lm_head.qw.data_ptr(),
+                lm_sm=self.lm_head.sm.data_ptr(),
+                short_vocab_ids=self._short_vocab_gpu.data_ptr(),
+                en=self._ws_en.data_ptr(),
+                ep=self._ws_ep.data_ptr(),
+                hn=self._ws_hn.data_ptr(),
+                h0=self._ws_h0.data_ptr(),
+                h1=self._ws_h1.data_ptr(),
+                hc_norm=self._ws_hc_norm.data_ptr(),
+                hc_da=self._ws_hc_da.data_ptr(),
+                hc_inj=self._ws_hc_inj.data_ptr(),
+                hc_mix=self._ws_hc_mix.data_ptr(),
+                qkv=self._ws_qkv.data_ptr(),
+                q_rot=self._ws_q_rot.data_ptr(),
+                k_rot=self._ws_k_rot.data_ptr(),
+                attn_gated=self._ws_attn_gated.data_ptr(),
+                blk_out=self._ws_blk_out.data_ptr(),
+                router=self._ws_router.data_ptr(),
+                topk_i=self._ws_topk_i.data_ptr(),
+                topk_w=self._ws_topk_w.data_ptr(),
+                se_gate=self._ws_se_gate.data_ptr(),
+                se_act=self._ws_se_act.data_ptr(),
+                se_out=self._ws_se_out.data_ptr(),
+                moe_act=self._ws_moe_act.data_ptr(),
+                moe_out=self._ws_moe_out.data_ptr(),
+                fhc_norm=self._ws_fhc_norm.data_ptr(),
+                fhc_da=self._ws_fhc_da.data_ptr(),
+                fhc_mix=self._ws_fhc_mix.data_ptr(),
+                pq_qx=self._ws_pq_qx.data_ptr(),
+                pq_csc=self._ws_pq_csc.data_ptr(),
+                pq_csum=self._ws_pq_csum.data_ptr(),
+                dedup_slots=self._ws_dedup_slots.data_ptr(),
+                dedup_c0=self._ws_dedup_c0.data_ptr(),
+                dedup_c1=self._ws_dedup_c1.data_ptr(),
+                dedup_nu=self._ws_dedup_nu.data_ptr(),
+                lm_blk_val=self._ws_lm_blk_val.data_ptr(),
+                lm_blk_idx=self._ws_lm_blk_idx.data_ptr(),
+                lm_out_tok=self._ws_lm_out_tok.data_ptr(),
+                H=self.H,
+                hc_c=self.hc_count,
+                d_out=self._ahc[4],
+                ahc_di_out_f=int(self._ahc[2].shape[0]),
+                mhc_di_out_f=int(self._mhc[2].shape[0]),
+                f_d_out=self._fhc[4],
+                nqh=nqh,
+                nkvh=nkvh,
+                hd=hd,
+                q_out=q_out,
+                k_out=k_out,
+                qkv_stride=q_out + k_out + v_out,
+                rotary_dim=self._rotary_dim,
+                n_exp=self._mlp[2],
+                k_eff=self._draft_top_k,
+                norm_topk=(1 if self._mlp[4] else 0),
+                se_i=se_i,
+                moe_i=int(exps.intermediate_dim),
+                pre_fc_eps=float(self._pre_fc_eps),
+                ahc_eps=float(self._ahc[8]),
+                ahc_inv_hc=float(self._ahc[9]),
+                mhc_eps=float(self._mhc[8]),
+                mhc_inv_hc=float(self._mhc[9]),
+                f_eps=float(self._fhc[8]),
+                f_inv_hc=float(self._fhc[9]),
+                qk_eps=float(self._attn[12]),
+                scaling=float(self._attn[9]),
+                pad1=0.0,
+            )
+
         torch.cuda.empty_cache()
         self.available = True
 
@@ -11364,10 +12306,26 @@ class HipFastMTPRunner:
         if not already_normed:
             hip.launch_hc_group_rmsnorm(h_in, norm_w, norm_v, self.hc_count, self.H, eps)
         if T == 2 and di_q4 and up_q4:
-            hip.launch_hc_q4_down_silu_inj_t2(di_a, di_b, norm_v, da_v, inj_v, d_out, self.hc_count, inv_hc, has_inj=1)
+            di_out_f = int(di_a.shape[0])
+            if self.hc_H >= 4096 and di_out_f <= 512:
+                hip.launch_quantize_bf16_g32(norm_v, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum, 2, self.hc_H)
+                hip.launch_hc_q4_down_silu_inj_t2_pq(
+                    di_a, di_b, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum,
+                    da_v, inj_v, di_out_f, self.hc_H, d_out, self.hc_count, inv_hc, has_inj=1,
+                )
+            else:
+                hip.launch_hc_q4_down_silu_inj_t2(di_a, di_b, norm_v, da_v, inj_v, d_out, self.hc_count, inv_hc, has_inj=1)
             hip.launch_hc_q4_up_sigmoid_mix_t2(up_a, up_b, da_v, norm_v, mix_v, self.hc_count, self.H, d_out)
         elif T == 1 and di_q4 and up_q4:
-            hip.launch_hc_q4_down_silu_inj_t1(di_a, di_b, norm_v, da_v, inj_v, d_out, self.hc_count, inv_hc, has_inj=1)
+            di_out_f = int(di_a.shape[0])
+            if self.hc_H >= 4096 and di_out_f <= 512:
+                hip.launch_quantize_bf16_g32(norm_v, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum, 1, self.hc_H)
+                hip.launch_hc_q4_down_silu_inj_t1_pq(
+                    di_a, di_b, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum,
+                    da_v, inj_v, di_out_f, self.hc_H, d_out, self.hc_count, inv_hc, has_inj=1,
+                )
+            else:
+                hip.launch_hc_q4_down_silu_inj_t1(di_a, di_b, norm_v, da_v, inj_v, d_out, self.hc_count, inv_hc, has_inj=1)
             hip.launch_hc_q4_up_sigmoid_mix_t1(up_a, up_b, da_v, norm_v, mix_v, self.hc_count, self.H, d_out)
         else:
             di_v = self._ws_hc_di[:T]
@@ -11512,7 +12470,16 @@ class HipFastMTPRunner:
         fn_w, fdi_q4, fdi_a, fdi_b, f_d_out, fup_q4, fup_a, fup_b, f_eps, f_inv = self._fhc
         hip.launch_hc_group_rmsnorm(h_last, fn_w, self._ws_fhc_norm, hc_c, H, f_eps)
         if fdi_q4 and fup_q4:
-            hip.launch_hc_q4_down_silu_inj_t1(fdi_a, fdi_b, self._ws_fhc_norm, self._ws_fhc_da, None, f_d_out, hc_c, f_inv, has_inj=0)
+            if self.hc_H >= 4096 and f_d_out <= 512:
+                hip.launch_quantize_bf16_g32(
+                    self._ws_fhc_norm, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum, 1, self.hc_H
+                )
+                hip.launch_hc_q4_down_silu_inj_t1_pq(
+                    fdi_a, fdi_b, self._ws_pq_qx, self._ws_pq_csc, self._ws_pq_csum,
+                    self._ws_fhc_da, None, f_d_out, self.hc_H, f_d_out, hc_c, f_inv, has_inj=0,
+                )
+            else:
+                hip.launch_hc_q4_down_silu_inj_t1(fdi_a, fdi_b, self._ws_fhc_norm, self._ws_fhc_da, None, f_d_out, hc_c, f_inv, has_inj=0)
             hip.launch_hc_q4_up_sigmoid_mix_t1(fup_a, fup_b, self._ws_fhc_da, self._ws_fhc_norm, self._ws_fhc_mix, hc_c, H, f_d_out)
         else:
             self._gemv(fdi_q4, fdi_a, fdi_b, self._ws_fhc_norm, self._ws_fhc_di)
@@ -11534,6 +12501,51 @@ class HipFastMTPRunner:
     @torch.inference_mode()
     def step_and_predict_id(self, h4_buf: torch.Tensor, tok_ids: Sequence[int], pos_start: int) -> Tuple[torch.Tensor, int]:
         """Stage 4A 超高速ドラフト予測: Smart Short-Vocab Indexed Argmax で 1 トークン ID のみ直出力。"""
+        T = len(tok_ids)
+        if self._c_mtp_dll is not None and T in (1, 2):
+            H = self.H
+            if self._cpu_emb_weight is not None and self._emb_pin is not None:
+                for ti, tid_val in enumerate(tok_ids):
+                    self._emb_pin[ti].copy_(self._cpu_emb_weight[int(tid_val)])
+                self._emb_gpu[:T].copy_(self._emb_pin[:T], non_blocking=True)
+                emb = self._emb_gpu[:T]
+            else:
+                emb = self.embed_tokens(torch.tensor([list(tok_ids)], device=self.device, dtype=torch.long)).view(T, H)
+
+            if pos_start + T <= self.max_pos_cache:
+                cos_rows = self._cos_tbl[0, pos_start : pos_start + T, :].contiguous()
+                sin_rows = self._sin_tbl[0, pos_start : pos_start + T, :].contiguous()
+            else:
+                pos_t = torch.arange(pos_start, pos_start + T, device=self.device, dtype=torch.long).view(1, 1, -1).expand(3, 1, -1)
+                cos_r, sin_r = self.mtp_head.rotary_emb(emb.unsqueeze(0), pos_t)
+                cos_rows = cos_r[0].contiguous()
+                sin_rows = sin_r[0].contiguous()
+
+            self._ensure_kv_cap(self._kv_len + T)
+            h4_in = h4_buf[:T] if h4_buf[:T].is_contiguous() else h4_buf[:T].contiguous()
+            stream_ptr = int(torch.cuda.current_stream().cuda_stream)
+            rc = self._c_mtp_dll.q4_dispatch_mtp_step(
+                self._c_mtp_launch_ptr,
+                stream_ptr,
+                ctypes.byref(self._c_mtp_fn_table),
+                ctypes.byref(self._c_mtp_desc),
+                h4_in.data_ptr(),
+                emb.data_ptr(),
+                cos_rows.data_ptr(),
+                sin_rows.data_ptr(),
+                self._kv_k.data_ptr(),
+                self._kv_v.data_ptr(),
+                int(self._kv_cap),
+                int(self._kv_len),
+                int(self._short_vocab_active_len),
+                int(T),
+            )
+            if rc != 0:
+                raise RuntimeError(f"q4_dispatch_mtp_step failed with HIP rc={rc} (T={T})")
+            self._kv_len += T
+            self.mtp_head._kv_len = self._kv_len
+            return self._ws_h0[T - 1 : T], int(self._ws_lm_out_tok[0].item())
+
         h_last, fhc_mix = self._step_hidden(h4_buf, tok_ids, pos_start)
         if self._short_vocab_gpu is not None:
             self.hip.launch_q4_lm_head_indexed_argmax(
@@ -12412,7 +13424,67 @@ def _self_test_all_kernels() -> None:
     lm_pq2_ms = (time.perf_counter() - t0) * 1000.0 / 40
     print(f"  [indexed_argmax]   exact_match=True (tok={got_tok}) | 75K={idx_75k_ms:.2f}ms vs lm_pq T1={lm_pq1_ms:.2f}ms / T2={lm_pq2_ms:.2f}ms")
 
-    # 12e. HipNativeDispatcher DLL build + sizeof check + C vs Python 2-layer parity (GDN + Exact PHOTON Attn + Final HC + LM)
+    # 12e. Opt #4 Unit Tests: 64-lane hc_down_pq, gdn_reg32, photon_mask_exact_lw_batch, add_broadcast_bf16
+    da_pq1 = torch.empty((1, 256), dtype=torch.bfloat16, device=dev)
+    inj_pq1 = torch.empty((1, 4), dtype=torch.bfloat16, device=dev)
+    da_pq2 = torch.empty((2, 256), dtype=torch.bfloat16, device=dev)
+    inj_pq2 = torch.empty((2, 4), dtype=torch.bfloat16, device=dev)
+    da_pq_seq = torch.empty((2, 256), dtype=torch.bfloat16, device=dev)
+    inj_pq_seq = torch.empty((2, 4), dtype=torch.bfloat16, device=dev)
+    x_hcd = torch.randn((2, 8192), dtype=torch.bfloat16, device=dev) * 0.2
+    q4_hcd_test = HipQ4Linear.from_weight_tensor(torch.randn((260, 8192), dtype=torch.bfloat16, device=dev) * 0.02, device=dev)
+    for ti in range(2):
+        hip.launch_quantize_bf16_g32(x_hcd[ti : ti + 1], pq_qx, pq_csc, pq_csum, 1, 8192)
+        hip.launch_hc_q4_down_silu_inj_t1_pq(q4_hcd_test.qw, q4_hcd_test.sm, pq_qx, pq_csc, pq_csum, da_pq_seq[ti : ti + 1], inj_pq_seq[ti : ti + 1], 260, 8192, 256, 4, 0.25, 1)
+    hip.launch_quantize_bf16_g32(x_hcd, pq_qx, pq_csc, pq_csum, 2, 8192)
+    hip.launch_hc_q4_down_silu_inj_t2_pq(q4_hcd_test.qw, q4_hcd_test.sm, pq_qx, pq_csc, pq_csum, da_pq2, inj_pq2, 260, 8192, 256, 4, 0.25, 1)
+    hip.launch_hc_q4_down_silu_inj_t1(q4_hcd_test.qw, q4_hcd_test.sm, x_hcd[:1], da_pq1, inj_pq1, 256, 4, 0.25, 1)
+    assert (da_pq2 - da_pq_seq).abs().max().item() == 0.0, "hc_down_t2_pq vs t1_pq x2 mismatch"
+    assert (inj_pq2 - inj_pq_seq).abs().max().item() == 0.0, "hc_down_t2_pq inj vs t1_pq x2 mismatch"
+    assert (da_pq1 - da_pq_seq[:1]).abs().max().item() == 0.0, "hc_down_t1_pq vs t1 mismatch"
+    del q4_hcd_test
+
+    rb_lw_a = torch.zeros((1, 1, 64), dtype=torch.float32, device=dev)
+    rb_lw_b = torch.zeros((1, 1, 64), dtype=torch.float32, device=dev)
+    rb_ptrs = torch.tensor([rb_lw_a.data_ptr(), rb_lw_b.data_ptr()], dtype=torch.int64, device=dev)
+    rb_slots = torch.tensor([17, 42], dtype=torch.int32, device=dev)
+    hip.launch_photon_mask_exact_lw_batch(rb_ptrs, rb_slots, 2)
+    assert math.isinf(rb_lw_a[0, 0, 17].item()) and rb_lw_a[0, 0, 17].item() < 0.0 and rb_lw_a[0, 0, 16].item() == 0.0
+    assert math.isinf(rb_lw_b[0, 0, 42].item()) and rb_lw_b[0, 0, 42].item() < 0.0 and rb_lw_b[0, 0, 41].item() == 0.0
+
+    bc_h = torch.randn((2, 4, 2048), dtype=torch.bfloat16, device=dev)
+    bc_ep = torch.randn((2, 2048), dtype=torch.bfloat16, device=dev)
+    bc_ref = bc_h + bc_ep.view(2, 1, 2048)
+    hip.launch_add_broadcast_bf16(bc_h, bc_ep, 2, 4, 2048)
+    assert (bc_h.float() - bc_ref.float()).abs().max().item() == 0.0, "add_broadcast_bf16 mismatch"
+
+    gdn_qk_b = torch.empty((4, 16 * 128), dtype=torch.float32, device=dev)
+    cs_r1 = torch.randn((1, 8192, 4), dtype=torch.bfloat16, device=dev) * 0.2
+    rs_r1 = torch.randn((1, 32, 128, 128), dtype=torch.float32, device=dev) * 0.05
+    cs_r2, rs_r2 = cs_r1.clone(), rs_r1.clone()
+    cs_r3, rs_r3 = cs_r1.clone(), rs_r1.clone()
+    cw_r = torch.randn((8192, 4), dtype=torch.bfloat16, device=dev) * 0.1
+    cb_r = torch.randn((8192,), dtype=torch.bfloat16, device=dev) * 0.05
+    al_r = torch.zeros((32,), dtype=torch.float32, device=dev)
+    db_r = torch.zeros((32,), dtype=torch.float32, device=dev)
+    nw_r = torch.ones((128,), dtype=torch.bfloat16, device=dev)
+    gin_r = torch.randn((2, 12352), dtype=torch.bfloat16, device=dev) * 0.2
+    gout_r1 = torch.empty((2, 4096), dtype=torch.bfloat16, device=dev)
+    gout_r2 = torch.empty((2, 4096), dtype=torch.bfloat16, device=dev)
+    gout_leg = torch.empty((2, 4096), dtype=torch.bfloat16, device=dev)
+    sc0_r = torch.empty_like(cs_r1); sr0_r = torch.empty_like(rs_r1)
+    for ti in range(2):
+        hip.launch_gdn_reg32(gin_r[ti : ti + 1], cs_r1, None, cw_r, cb_r, gdn_qk_b, al_r, db_r, nw_r, rs_r1, None, gout_r1[ti : ti + 1], 1, 16, 32, 4, 4, True, 8192, 12288, 12320, 1e-6, False)
+    hip.launch_gdn_reg32(gin_r, cs_r2, sc0_r, cw_r, cb_r, gdn_qk_b, al_r, db_r, nw_r, rs_r2, sr0_r, gout_r2, 2, 16, 32, 4, 4, True, 8192, 12288, 12320, 1e-6, False)
+    hip.launch_gdn_conv1d_recurrence_gated_norm_multiT(gin_r, cs_r3, sc0_r.clone(), None, cw_r, cb_r, al_r, db_r, nw_r, rs_r3, sr0_r.clone(), None, gout_leg, 2, 16, 32, 128, 128, 4, 4, True, 8192, 12288, 12320, 1e-6, False)
+    r32_seq_err = (gout_r2.float() - gout_r1.float()).abs().max().item()
+    r32_leg_err = (gout_r2.float() - gout_leg.float()).abs().max().item()
+    r32_state_err = (rs_r2 - rs_r1).abs().max().item()
+    assert r32_seq_err == 0.0 and r32_state_err <= 1e-6, f"gdn_reg32 T=2 vs T=1x2 mismatch: out={r32_seq_err}, st={r32_state_err}"
+    assert r32_leg_err <= 0.05, f"gdn_reg32 vs legacy mismatch: {r32_leg_err}"
+    print(f"  [Opt #4 units]     hc_down_pq=0.00000 | gdn_reg32 T2_vs_T1x2={r32_seq_err:.5f} vs_legacy={r32_leg_err:.4f} | mask_batch/bcast=OK")
+
+    # 12f. HipNativeDispatcher DLL build + sizeof check (5 structs) + C vs Python 2-layer & MTP parity
     c_dll = HipNativeDispatcher._load_or_build_dll()
     launch_fn_ptr = int(ctypes.cast(hip.hip.hipModuleLaunchKernel, ctypes.c_void_p).value or 0)
     assert launch_fn_ptr != 0
@@ -12468,48 +13540,7 @@ def _self_test_all_kernels() -> None:
     dt_bias_c = torch.zeros((32,), dtype=torch.float32, device=dev)
     nw_gdn_c = torch.ones((128,), dtype=torch.bfloat16, device=dev)
 
-    fn_tbl = C_Q4FuncTable(
-        hc_group_rmsnorm=int(hip.funcs["hc_group_rmsnorm_bf16"].value),
-        quantize_pq=int(hip.funcs["quantize_bf16_g32_global"].value),
-        hc_down_t1=int(hip.funcs["hc_q4_down_silu_inj_t1"].value),
-        hc_down_t2=int(hip.funcs["hc_q4_down_silu_inj_t2"].value),
-        hc_up_t1=int(hip.funcs["hc_q4_up_sigmoid_mix_t1"].value),
-        hc_up_t2=int(hip.funcs["hc_q4_up_sigmoid_mix_t2"].value),
-        q4_gemv_t1_v1=int(hip.funcs["q4_g32_gemv_t1_v1"].value),
-        q4_gemv_t1_v2=int(hip.funcs["q4_g32_gemv_t1_v2"].value),
-        q4_gemv_t2_v1=int(hip.funcs["q4_g32_gemv_t2_v1"].value),
-        q4_gemv_t2_v2=int(hip.funcs["q4_g32_gemv_t2_v2"].value),
-        q4_gemv_t1_v1_pq=int(hip.funcs["q4_g32_gemv_t1_v1_pq"].value),
-        q4_gemv_t1_v2_pq=int(hip.funcs["q4_g32_gemv_t1_v2_pq"].value),
-        q4_gemv_t2_v1_pq=int(hip.funcs["q4_g32_gemv_t2_v1_pq"].value),
-        q4_gemv_t2_v2_pq=int(hip.funcs["q4_g32_gemv_t2_v2_pq"].value),
-        gdn_t1=int(hip.funcs["gdn_conv1d_recurrence_gated_norm_t1"].value),
-        gdn_multiT=int(hip.funcs["gdn_conv1d_recurrence_gated_norm_multiT"].value),
-        attn_rope_t1=int(hip.funcs["attn_qkv_rmsnorm_rope_t1"].value),
-        attn_rope_multiT=int(hip.funcs["attn_qkv_rmsnorm_rope_multiT"].value),
-        attn_l2_route_t1=int(hip.funcs["attn_photon_l2_route_t1"].value),
-        attn_photon_gqa_t1=int(hip.funcs["attn_photon_gqa_gate_t1"].value),
-        hc_res_inj_norm_t1=int(hip.funcs["hc_residual_inject_rmsnorm_t1"].value),
-        hc_res_inj_norm_multiT=int(hip.funcs["hc_residual_inject_rmsnorm_multiT"].value),
-        int8_gemv_t1_sm=int(hip.funcs["int8_gemv_t1_small_m"].value),
-        int8_gemv_multiT_sm=int(hip.funcs["int8_gemv_small_m_multiT"].value),
-        router_t1=int(hip.funcs["router_softmax_topk_se_gate"].value),
-        router_multiT=int(hip.funcs["router_softmax_topk_se_gate_multiT"].value),
-        se_gu_silu_t1=int(hip.funcs["q4_sdot4_gate_up_silu_t1"].value),
-        se_gu_silu_t2=int(hip.funcs["q4_sdot4_gate_up_silu_t2"].value),
-        moe_dedup_t2=int(hip.funcs["moe_dedup_t2"].value),
-        moe_gu_t1=int(hip.funcs["moe_q3_sdot4_gate_up_silu"].value),
-        moe_gu_t2_dedup=int(hip.funcs["moe_q3_sdot4_gate_up_silu_t2_dedup"].value),
-        moe_dn=int(hip.funcs["moe_q3_sdot4_down_weighted_sum"].value),
-        res_moe_norm_t1=int(hip.funcs["hc_residual_inject_moe_rmsnorm_t1"].value),
-        res_moe_norm_multiT=int(hip.funcs["hc_residual_inject_moe_rmsnorm_multiT"].value),
-        res_moe_t1=int(hip.funcs["hc_residual_inject_moe_bf16"].value),
-        res_moe_multiT=int(hip.funcs["hc_residual_inject_moe_multiT"].value),
-        attn_l1_leaf_route_t1=int(hip.funcs["attn_photon_l1_leaf_route_t1"].value),
-        attn_photon_gqa_leaf_t1=int(hip.funcs["attn_photon_gqa_leaf_gate_t1"].value),
-        router_t2_dedup=int(hip.funcs["router_softmax_topk_se_gate_t2_dedup"].value),
-        moe_dn_t2_dedup=int(hip.funcs["moe_q3_sdot4_down_weighted_sum_t2_dedup"].value),
-    )
+    fn_tbl = HipNativeDispatcher.build_func_table(hip)
     leaf_mask_b = torch.empty((2, 1024), dtype=torch.uint8, device=dev)
     ws_d = C_Q4WorkspaceDesc(
         h0=h0_b.data_ptr(), h1=h1_b.data_ptr(), hc_norm=hc_n_b.data_ptr(), hc_da=hc_da_b.data_ptr(),
@@ -12522,6 +13553,7 @@ def _self_test_all_kernels() -> None:
         dedup_slots=dedup_t[0].data_ptr(), dedup_c0=dedup_t[1].data_ptr(), dedup_c1=dedup_t[2].data_ptr(), dedup_nu=dedup_t[3].data_ptr(),
         logits=logits_c_b.data_ptr(), fhc_nw=nw_t.data_ptr(), fhc_di_qw=q4_fhc_di.qw.data_ptr(), fhc_di_sm=q4_fhc_di.sm.data_ptr(),
         fhc_up_qw=q4_hc_up.qw.data_ptr(), fhc_up_sm=q4_hc_up.sm.data_ptr(), lm_qw=q4_gin_b.qw.data_ptr(), lm_sm=q4_gin_b.sm.data_ptr(),
+        gdn_qk=gdn_qk_b.data_ptr(),
         H=H_t, hc_c=hc_c_t, f_d_out=d_out_t, lm_vocab=vocab_t, rotary_dim=64,
         open_g_mask_stride=256, gdn_in_stride=12352, attn_qkv_stride=9216, attn_nqh_hd=4096, attn_k_rot_stride_elems=512,
         n_layers=n_c_layers, open_leaf_mask_stride=1024, f_eps=1e-6, f_inv_hc=0.25,
@@ -12613,18 +13645,16 @@ def _self_test_all_kernels() -> None:
             for li_t in range(2):
                 if not nready:
                     hip.launch_hc_group_rmsnorm(h_c, nw_t, hc_n_b[:tm], 4, H_t, 1e-6)
+                hip.launch_quantize_bf16_g32(hc_n_b[:tm], pq_qx, pq_csc, pq_csum, tm, 8192)
                 if tm == 1:
-                    hip.launch_hc_q4_down_silu_inj_t1(q4_hc_di.qw, q4_hc_di.sm, hc_n_b[:1], hc_da_b[:1], hc_inj_b[:1], d_out_t, 4, 0.25, 1)
+                    hip.launch_hc_q4_down_silu_inj_t1_pq(q4_hc_di.qw, q4_hc_di.sm, pq_qx, pq_csc, pq_csum, hc_da_b[:1], hc_inj_b[:1], d_out_t + 4, 8192, d_out_t, 4, 0.25, 1)
                     hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, hc_da_b[:1], hc_n_b[:1], hc_mix_b[:1], 4, H_t, d_out_t)
                 else:
-                    hip.launch_hc_q4_down_silu_inj_t2(q4_hc_di.qw, q4_hc_di.sm, hc_n_b, hc_da_b, hc_inj_b, d_out_t, 4, 0.25, 1)
+                    hip.launch_hc_q4_down_silu_inj_t2_pq(q4_hc_di.qw, q4_hc_di.sm, pq_qx, pq_csc, pq_csum, hc_da_b, hc_inj_b, d_out_t + 4, 8192, d_out_t, 4, 0.25, 1)
                     hip.launch_hc_q4_up_sigmoid_mix_t2(q4_hc_up.qw, q4_hc_up.sm, hc_da_b, hc_n_b, hc_mix_b, 4, H_t, d_out_t)
                 if li_t == 0:
                     hip.launch_q4_gemv(q4_gin_b.qw, q4_gin_b.sm, hc_mix_b[:tm], gdn_in_b[:tm])
-                    if tm == 1:
-                        hip.launch_gdn_conv1d_recurrence_gated_norm_t1(gdn_in_b[:1], cs_run, cw_c, cb_c, A_log_c, dt_bias_c, nw_gdn_c, rs_run, gdn_core_b[:1], 16, 32, 128, 128, 4, 4, True, 8192, 12288, 12320, 1e-6, False)
-                    else:
-                        hip.launch_gdn_conv1d_recurrence_gated_norm_multiT(gdn_in_b, cs_run, sc0_run, None, cw_c, cb_c, A_log_c, dt_bias_c, nw_gdn_c, rs_run, sr0_run, None, gdn_core_b, 2, 16, 32, 128, 128, 4, 4, True, 8192, 12288, 12320, 1e-6, False)
+                    hip.launch_gdn_reg32(gdn_in_b[:tm], cs_run, (sc0_run if tm == 2 else None), cw_c, cb_c, gdn_qk_b, A_log_c, dt_bias_c, nw_gdn_c, rs_run, (sr0_run if tm == 2 else None), gdn_core_b[:tm], tm, 16, 32, 4, 4, True, 8192, 12288, 12320, 1e-6, False)
                     hip.launch_q4_gemv(q4_proj4k.qw, q4_proj4k.sm, gdn_core_b[:tm], blk_out_b[:tm])
                 else:
                     hip.launch_q4_gemv(q4_qkv_b.qw, q4_qkv_b.sm, hc_mix_b[:tm], attn_qkv_b[:tm])
@@ -12642,11 +13672,13 @@ def _self_test_all_kernels() -> None:
                     hip.launch_q4_gemv(q4_proj4k.qw, q4_proj4k.sm, attn_gated_b[:tm], blk_out_b[:tm])
                 if tm == 1:
                     hip.launch_hc_residual_inject_rmsnorm_t1(h_c, blk_out_b[:1], hc_inj_b[:1], nw_t, h_n, hc_n_b[:1], 4, H_t, 1e-6)
-                    hip.launch_hc_q4_down_silu_inj_t1(q4_hc_di.qw, q4_hc_di.sm, hc_n_b[:1], hc_da_b[:1], hc_inj_b[:1], d_out_t, 4, 0.25, 1)
+                    hip.launch_quantize_bf16_g32(hc_n_b[:1], pq_qx, pq_csc, pq_csum, 1, 8192)
+                    hip.launch_hc_q4_down_silu_inj_t1_pq(q4_hc_di.qw, q4_hc_di.sm, pq_qx, pq_csc, pq_csum, hc_da_b[:1], hc_inj_b[:1], d_out_t + 4, 8192, d_out_t, 4, 0.25, 1)
                     hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, hc_da_b[:1], hc_n_b[:1], hc_mix_b[:1], 4, H_t, d_out_t)
                 else:
                     hip.launch_hc_residual_inject_rmsnorm_multiT(h_c, blk_out_b, hc_inj_b, nw_t, h_n, hc_n_b, 2, 4, H_t, 1e-6)
-                    hip.launch_hc_q4_down_silu_inj_t2(q4_hc_di.qw, q4_hc_di.sm, hc_n_b, hc_da_b, hc_inj_b, d_out_t, 4, 0.25, 1)
+                    hip.launch_quantize_bf16_g32(hc_n_b, pq_qx, pq_csc, pq_csum, 2, 8192)
+                    hip.launch_hc_q4_down_silu_inj_t2_pq(q4_hc_di.qw, q4_hc_di.sm, pq_qx, pq_csc, pq_csum, hc_da_b, hc_inj_b, d_out_t + 4, 8192, d_out_t, 4, 0.25, 1)
                     hip.launch_hc_q4_up_sigmoid_mix_t2(q4_hc_up.qw, q4_hc_up.sm, hc_da_b, hc_n_b, hc_mix_b, 4, H_t, d_out_t)
                 hip.launch_int8_gemv(i8_router.w_int8, i8_router.row_scale, hc_mix_b[:tm], router_b[:tm])
                 if tm == 1:
@@ -12662,17 +13694,143 @@ def _self_test_all_kernels() -> None:
                 else:
                     hip.launch_hc_residual_inject_moe_rmsnorm_multiT(h_n, moe_out_b, se_out_b, se_gate_b, hc_inj_b, nw_t, h_c, hc_n_b, 2, 4, H_t, 1e-6)
                 nready = True
+            hip.launch_quantize_bf16_g32(hc_n_b[:tm], pq_qx, pq_csc, pq_csum, tm, 8192)
             if tm == 1:
-                hip.launch_hc_q4_down_silu_inj_t1(q4_fhc_di.qw, q4_fhc_di.sm, hc_n_b[:1], hc_da_b[:1], None, d_out_t, 4, 0.25, 0)
+                hip.launch_hc_q4_down_silu_inj_t1_pq(q4_fhc_di.qw, q4_fhc_di.sm, pq_qx, pq_csc, pq_csum, hc_da_b[:1], None, d_out_t, 8192, d_out_t, 4, 0.25, 0)
                 hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, hc_da_b[:1], hc_n_b[:1], hc_mix_b[:1], 4, H_t, d_out_t)
             else:
-                hip.launch_hc_q4_down_silu_inj_t2(q4_fhc_di.qw, q4_fhc_di.sm, hc_n_b, hc_da_b, None, d_out_t, 4, 0.25, 0)
+                hip.launch_hc_q4_down_silu_inj_t2_pq(q4_fhc_di.qw, q4_fhc_di.sm, pq_qx, pq_csc, pq_csum, hc_da_b, None, d_out_t, 8192, d_out_t, 4, 0.25, 0)
                 hip.launch_hc_q4_up_sigmoid_mix_t2(q4_hc_up.qw, q4_hc_up.sm, hc_da_b, hc_n_b, hc_mix_b, 4, H_t, d_out_t)
             hip.launch_quantize_bf16_g32(hc_mix_b[:tm], pq_qx, pq_csc, pq_csum, tm, H_t)
             hip.launch_q4_gemv_pq(q4_gin_b.qw, q4_gin_b.sm, pq_qx, pq_csc, pq_csum, logits_c_b[:tm], tm, H_t)
             assert not torch.isnan(c_out).any() and not torch.isnan(logits_c_b[:tm]).any(), f"NaN in dispatcher output (T={tm}, leaf={use_leaf})"
             c_py_err = (c_out.float() - logits_c_b[:tm].float()).abs().max().item()
             assert c_py_err == 0.0, f"C vs Python dispatcher mismatch (T={tm}, leaf={use_leaf}): err={c_py_err}"
+
+    # 12g. q4_dispatch_mtp_step C99 vs Python parity test (T=1, 2)
+    q4_2k = HipQ4Linear.from_weight_tensor(torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev) * 0.02, device=dev)
+    mtp_sv_ids = torch.randperm(vocab_t, dtype=torch.int32, device=dev)[:1024].contiguous()
+    mtp_en = torch.empty((2, H_t), dtype=torch.bfloat16, device=dev)
+    mtp_ep = torch.empty((2, H_t), dtype=torch.bfloat16, device=dev)
+    mtp_hn = torch.empty((2, 8192), dtype=torch.bfloat16, device=dev)
+    mtp_fhc_n = torch.empty((1, 8192), dtype=torch.bfloat16, device=dev)
+    mtp_fhc_da = torch.empty((1, d_out_t), dtype=torch.bfloat16, device=dev)
+    mtp_fhc_mix = torch.empty((1, H_t), dtype=torch.bfloat16, device=dev)
+    mtp_blk_val = torch.empty((256,), dtype=torch.float32, device=dev)
+    mtp_blk_idx = torch.empty((256,), dtype=torch.int32, device=dev)
+    mtp_out_tok = torch.empty((1,), dtype=torch.int32, device=dev)
+    mtp_py_tok = torch.empty((1,), dtype=torch.int32, device=dev)
+    kv_k_init = torch.randn((1, 2, 64, 256), dtype=torch.bfloat16, device=dev) * 0.1
+    kv_v_init = torch.randn((1, 2, 64, 256), dtype=torch.bfloat16, device=dev) * 0.1
+    kv_k_c = torch.empty_like(kv_k_init); kv_v_c = torch.empty_like(kv_v_init)
+    kv_k_p = torch.empty_like(kv_k_init); kv_v_p = torch.empty_like(kv_v_init)
+    emb_mtp = torch.randn((2, H_t), dtype=torch.bfloat16, device=dev) * 0.2
+    nw_emb_p1 = torch.ones((H_t,), dtype=torch.bfloat16, device=dev)
+    mtp_desc = C_Q4MtpDesc(
+        norm_emb_p1=nw_emb_p1.data_ptr(), norm_hid_p1=nw_t.data_ptr(),
+        fc_emb_qw=q4_2k.qw.data_ptr(), fc_emb_sm=q4_2k.sm.data_ptr(),
+        fc_hid_qw=q4_2k.qw.data_ptr(), fc_hid_sm=q4_2k.sm.data_ptr(),
+        ahc_nw=nw_t.data_ptr(), ahc_di_qw=q4_hc_di.qw.data_ptr(), ahc_di_sm=q4_hc_di.sm.data_ptr(),
+        ahc_up_qw=q4_hc_up.qw.data_ptr(), ahc_up_sm=q4_hc_up.sm.data_ptr(),
+        mhc_nw=nw_t.data_ptr(), mhc_di_qw=q4_hc_di.qw.data_ptr(), mhc_di_sm=q4_hc_di.sm.data_ptr(),
+        mhc_up_qw=q4_hc_up.qw.data_ptr(), mhc_up_sm=q4_hc_up.sm.data_ptr(),
+        fhc_nw=nw_t.data_ptr(), fhc_di_qw=q4_fhc_di.qw.data_ptr(), fhc_di_sm=q4_fhc_di.sm.data_ptr(),
+        fhc_up_qw=q4_hc_up.qw.data_ptr(), fhc_up_sm=q4_hc_up.sm.data_ptr(),
+        qkv_qw=q4_qkv_b.qw.data_ptr(), qkv_sm=q4_qkv_b.sm.data_ptr(),
+        q_nw=qn_t.data_ptr(), k_nw=qn_t.data_ptr(),
+        ao_qw=q4_proj4k.qw.data_ptr(), ao_sm=q4_proj4k.sm.data_ptr(),
+        router_w8=i8_router.w_int8.data_ptr(), router_sc=i8_router.row_scale.data_ptr(),
+        se_gu_qw=q4_se_gu.qw.data_ptr(), se_gu_sm=q4_se_gu.sm.data_ptr(),
+        se_dn_qw=q4_se_dn.qw.data_ptr(), se_dn_sm=q4_se_dn.sm.data_ptr(),
+        moe_gu_qw_ptrs=exps_d._gu_qw_ptrs.data_ptr(), moe_gu_sm_ptrs=exps_d._gu_sm_ptrs.data_ptr(),
+        moe_dn_qw_ptrs=exps_d._dn_qw_ptrs.data_ptr(), moe_dn_sm_ptrs=exps_d._dn_sm_ptrs.data_ptr(),
+        lm_qw=q4_gin_b.qw.data_ptr(), lm_sm=q4_gin_b.sm.data_ptr(), short_vocab_ids=mtp_sv_ids.data_ptr(),
+        en=mtp_en.data_ptr(), ep=mtp_ep.data_ptr(), hn=mtp_hn.data_ptr(),
+        h0=h0_b.data_ptr(), h1=h1_b.data_ptr(), hc_norm=hc_n_b.data_ptr(), hc_da=hc_da_b.data_ptr(),
+        hc_inj=hc_inj_b.data_ptr(), hc_mix=hc_mix_b.data_ptr(), qkv=attn_qkv_b.data_ptr(),
+        q_rot=q_rot_b.data_ptr(), k_rot=k_rot_b.data_ptr(), attn_gated=attn_gated_b.data_ptr(), blk_out=blk_out_b.data_ptr(),
+        router=router_b.data_ptr(), topk_i=topk_i_b.data_ptr(), topk_w=topk_w_b.data_ptr(),
+        se_gate=se_gate_b.data_ptr(), se_act=se_act_b.data_ptr(), se_out=se_out_b.data_ptr(),
+        moe_act=moe_act_b.data_ptr(), moe_out=moe_out_b.data_ptr(),
+        fhc_norm=mtp_fhc_n.data_ptr(), fhc_da=mtp_fhc_da.data_ptr(), fhc_mix=mtp_fhc_mix.data_ptr(),
+        pq_qx=pq_qx.data_ptr(), pq_csc=pq_csc.data_ptr(), pq_csum=pq_csum.data_ptr(),
+        dedup_slots=dedup_t[0].data_ptr(), dedup_c0=dedup_t[1].data_ptr(), dedup_c1=dedup_t[2].data_ptr(), dedup_nu=dedup_t[3].data_ptr(),
+        lm_blk_val=mtp_blk_val.data_ptr(), lm_blk_idx=mtp_blk_idx.data_ptr(), lm_out_tok=mtp_out_tok.data_ptr(),
+        H=H_t, hc_c=hc_c_t, d_out=d_out_t, ahc_di_out_f=d_out_t + 4, mhc_di_out_f=d_out_t + 4, f_d_out=d_out_t,
+        nqh=16, nkvh=2, hd=256, q_out=8192, k_out=512, qkv_stride=9216, rotary_dim=64,
+        n_exp=n_exp_t, k_eff=6, norm_topk=1, se_i=se_i_t, moe_i=I_d,
+        pre_fc_eps=1e-6, ahc_eps=1e-6, ahc_inv_hc=0.25, mhc_eps=1e-6, mhc_inv_hc=0.25,
+        f_eps=1e-6, f_inv_hc=0.25, qk_eps=1e-6, scaling=0.0625, pad1=0.0,
+    )
+    for tm in (1, 2):
+        kv_k_c.copy_(kv_k_init); kv_v_c.copy_(kv_v_init)
+        kv_k_p.copy_(kv_k_init); kv_v_p.copy_(kv_v_init)
+        rc_m = c_dll.q4_dispatch_mtp_step(
+            launch_fn_ptr, s_ptr, ctypes.byref(fn_tbl), ctypes.byref(mtp_desc),
+            h0_init[:tm].data_ptr(), emb_mtp[:tm].data_ptr(), cos_t[:tm].data_ptr(), sin_t[:tm].data_ptr(),
+            kv_k_c.data_ptr(), kv_v_c.data_ptr(), 64, 16, 1024, tm,
+        )
+        assert rc_m == 0, f"q4_dispatch_mtp_step(T={tm}) rc={rc_m}"
+        c_h_last = h0_b[tm - 1 : tm].clone()
+        c_tok = int(mtp_out_tok[0].item())
+
+        # Equivalent Python MTP sequence
+        hip.launch_hc_group_rmsnorm(emb_mtp[:tm], nw_emb_p1, mtp_en[:tm], 1, H_t, 1e-6)
+        hip.launch_q4_gemv(q4_2k.qw, q4_2k.sm, mtp_en[:tm], mtp_ep[:tm])
+        hip.launch_hc_group_rmsnorm(h0_init[:tm], nw_t, mtp_hn[:tm], 4, H_t, 1e-6)
+        h_m0 = torch.empty((tm, 8192), dtype=torch.bfloat16, device=dev)
+        h_m1 = torch.empty_like(h_m0)
+        for ti_t in range(tm):
+            hip.launch_q4_gemv(q4_2k.qw, q4_2k.sm, mtp_hn[ti_t].view(4, H_t), h_m0[ti_t].view(4, H_t))
+        h_m0.view(tm, 4, H_t).add_(mtp_ep[:tm].view(tm, 1, H_t))
+        hip.launch_hc_group_rmsnorm(h_m0, nw_t, hc_n_b[:tm], 4, H_t, 1e-6)
+        hip.launch_quantize_bf16_g32(hc_n_b[:tm], pq_qx, pq_csc, pq_csum, tm, 8192)
+        if tm == 1:
+            hip.launch_hc_q4_down_silu_inj_t1_pq(q4_hc_di.qw, q4_hc_di.sm, pq_qx, pq_csc, pq_csum, hc_da_b[:1], hc_inj_b[:1], d_out_t + 4, 8192, d_out_t, 4, 0.25, 1)
+            hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, hc_da_b[:1], hc_n_b[:1], hc_mix_b[:1], 4, H_t, d_out_t)
+        else:
+            hip.launch_hc_q4_down_silu_inj_t2_pq(q4_hc_di.qw, q4_hc_di.sm, pq_qx, pq_csc, pq_csum, hc_da_b, hc_inj_b, d_out_t + 4, 8192, d_out_t, 4, 0.25, 1)
+            hip.launch_hc_q4_up_sigmoid_mix_t2(q4_hc_up.qw, q4_hc_up.sm, hc_da_b, hc_n_b, hc_mix_b, 4, H_t, d_out_t)
+        hip.launch_q4_gemv(q4_qkv_b.qw, q4_qkv_b.sm, hc_mix_b[:tm], attn_qkv_b[:tm])
+        if tm == 1:
+            hip.launch_attn_rmsnorm_rope_t1(attn_qkv_b[:1], qn_t, qn_t, cos_t[0], sin_t[0], q_rot_b[0], k_rot_b[0], 16, 2, 256, 64, 1e-6)
+        else:
+            hip.launch_attn_rmsnorm_rope_multiT(attn_qkv_b, qn_t, qn_t, cos_t, sin_t, q_rot_b, k_rot_b, 2, 16, 2, 256, 64, 1e-6)
+        for ti_t in range(tm):
+            hip.launch_attn_exact_gqa_gate_t1(q_rot_b[ti_t], k_rot_b[ti_t], attn_qkv_b[ti_t:ti_t+1], kv_k_p[0], kv_v_p[0], attn_gated_b[ti_t:ti_t+1], 16, 2, 256, 64, 16 + ti_t, 16 + ti_t + 1, 8192, 512, 0.0625)
+        hip.launch_q4_gemv(q4_proj4k.qw, q4_proj4k.sm, attn_gated_b[:tm], blk_out_b[:tm])
+        if tm == 1:
+            hip.launch_hc_residual_inject_rmsnorm_t1(h_m0, blk_out_b[:1], hc_inj_b[:1], nw_t, h_m1, hc_n_b[:1], 4, H_t, 1e-6)
+            hip.launch_quantize_bf16_g32(hc_n_b[:1], pq_qx, pq_csc, pq_csum, 1, 8192)
+            hip.launch_hc_q4_down_silu_inj_t1_pq(q4_hc_di.qw, q4_hc_di.sm, pq_qx, pq_csc, pq_csum, hc_da_b[:1], hc_inj_b[:1], d_out_t + 4, 8192, d_out_t, 4, 0.25, 1)
+            hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, hc_da_b[:1], hc_n_b[:1], hc_mix_b[:1], 4, H_t, d_out_t)
+        else:
+            hip.launch_hc_residual_inject_rmsnorm_multiT(h_m0, blk_out_b, hc_inj_b, nw_t, h_m1, hc_n_b, 2, 4, H_t, 1e-6)
+            hip.launch_quantize_bf16_g32(hc_n_b, pq_qx, pq_csc, pq_csum, 2, 8192)
+            hip.launch_hc_q4_down_silu_inj_t2_pq(q4_hc_di.qw, q4_hc_di.sm, pq_qx, pq_csc, pq_csum, hc_da_b, hc_inj_b, d_out_t + 4, 8192, d_out_t, 4, 0.25, 1)
+            hip.launch_hc_q4_up_sigmoid_mix_t2(q4_hc_up.qw, q4_hc_up.sm, hc_da_b, hc_n_b, hc_mix_b, 4, H_t, d_out_t)
+        hip.launch_int8_gemv(i8_router.w_int8, i8_router.row_scale, hc_mix_b[:tm], router_b[:tm])
+        if tm == 1:
+            hip.launch_router_topk_se_gate(router_b[:1], topk_i_b[:6], topk_w_b[:6], se_gate_b[:1], n_exp_t, 6, True)
+            hip.launch_q4_gate_up_silu_t1(q4_se_gu.qw, q4_se_gu.sm, hc_mix_b[:1], se_act_b[:1], se_i_t, H_t)
+        else:
+            hip.launch_router_topk_se_gate_multiT(router_b, topk_i_b, topk_w_b, se_gate_b, 2, n_exp_t, 6, True)
+            hip.launch_q4_gate_up_silu_t2(q4_se_gu.qw, q4_se_gu.sm, hc_mix_b, se_act_b, se_i_t, H_t)
+        hip.launch_q4_gemv(q4_se_dn.qw, q4_se_dn.sm, se_act_b[:tm], se_out_b[:tm])
+        hip.launch_moe_q3(exps_d._gu_qw_ptrs, exps_d._gu_sm_ptrs, exps_d._dn_qw_ptrs, exps_d._dn_sm_ptrs, topk_i_b[:tm*6], topk_w_b[:tm*6], hc_mix_b[:tm], moe_act_b[:tm*6], moe_out_b[:tm], tm, 6, H_t, I_d, dedup_bufs=(dedup_t if tm == 2 else None))
+        if tm == 1:
+            hip.launch_hc_residual_inject_moe(h_m1, moe_out_b[:1], se_out_b[:1], se_gate_b[:1], hc_inj_b[:1], h_m0, 4, H_t)
+        else:
+            hip.launch_hc_residual_inject_moe_multiT(h_m1, moe_out_b, se_out_b, se_gate_b, hc_inj_b, h_m0, tm, 4, H_t)
+        hip.launch_hc_group_rmsnorm(h_m0[tm - 1 : tm], nw_t, mtp_fhc_n, 4, H_t, 1e-6)
+        hip.launch_quantize_bf16_g32(mtp_fhc_n, pq_qx, pq_csc, pq_csum, 1, 8192)
+        hip.launch_hc_q4_down_silu_inj_t1_pq(q4_fhc_di.qw, q4_fhc_di.sm, pq_qx, pq_csc, pq_csum, mtp_fhc_da, None, d_out_t, 8192, d_out_t, 4, 0.25, 0)
+        hip.launch_hc_q4_up_sigmoid_mix_t1(q4_hc_up.qw, q4_hc_up.sm, mtp_fhc_da, mtp_fhc_n, mtp_fhc_mix, 4, H_t, d_out_t)
+        hip.launch_q4_lm_head_indexed_argmax(q4_gin_b.qw, q4_gin_b.sm, mtp_fhc_mix, pq_qx, pq_csc, pq_csum, mtp_sv_ids, 1024, mtp_blk_val, mtp_blk_idx, mtp_py_tok, H_t)
+        p_tok = int(mtp_py_tok[0].item())
+        h_err = (c_h_last.float() - h_m0[tm - 1 : tm].float()).abs().max().item()
+        kv_err = max((kv_k_c - kv_k_p).abs().max().item(), (kv_v_c - kv_v_p).abs().max().item())
+        assert h_err == 0.0 and c_tok == p_tok and kv_err == 0.0, f"MTP C vs Py mismatch (T={tm}): h_err={h_err}, tok={c_tok} vs {p_tok}, kv_err={kv_err}"
 
     # Measure CPU_enqueue time for C dispatch (2 layers x 20 calls = 40 layers worth) vs single C loop
     torch.cuda.synchronize()
@@ -12685,7 +13843,7 @@ def _self_test_all_kernels() -> None:
         )
     c_enq_40l_ms = (time.perf_counter() - te0) * 1000.0
     torch.cuda.synchronize()
-    print(f"  [C99 dispatch]     C vs Python max_err=0.00000 (T=1/2 Exact & Leaf) | 40L CPU_enqueue={c_enq_40l_ms:.2f}ms")
+    print(f"  [C99 dispatch]     C vs Python max_err=0.00000 (T=1/2 Exact & Leaf) | q4_dispatch_mtp_step exact_match=True | 40L CPU_enqueue={c_enq_40l_ms:.2f}ms")
 
 
 if __name__ == "__main__":
