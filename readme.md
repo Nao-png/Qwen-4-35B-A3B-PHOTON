@@ -147,85 +147,114 @@ python qwen4_35b_photon_engine_v2.py \
 
 ```mermaid
 flowchart TB
-    subgraph INPUT["入力・前処理"]
-        Prompt["長文プロンプト (Chunked Prefill: 256 tok)"]
-        PLE["20.5B N-gram PLE テーブル (NVMe SSD mmap + L1 LRU キャッシュ)"]
+    subgraph INPUT["1. 入力・前処理"]
+        Prompt["長文プロンプト / Chunked Prefill 256 tok"]
+        PLE["20.5B N-gram PLE / NVMe SSD mmap + L1 LRU"]
     end
 
-    subgraph MODEL["Qwen4-35B-A3B 40層ハイブリッド構造 (35B / Active 3B)"]
-        GDN["30層: Gated DeltaNet (線形Attention / O(1)状態・無改変)"]
-        PHOTON["10層: Qwen4MoeTextAttention -> PHOTON 階層KVキャッシュ (80-94% Read削減)"]
-        MOE["256 Expert MoE (Active 8 + Shared 1 / Q3_G128 or Group-First INT4)"]
-        HC["4-stream HyperConnections (融合HIPカーネル)"]
+    subgraph DECODER["2. Qwen4-35B-A3B 40層ハイブリッドデコーダ"]
+        GDN["30層 Gated DeltaNet / O1状態・無改変維持"]
+        PHOTON["10層 Qwen4MoeTextAttention / PHOTON 階層 KV 置換"]
+        MOE["256 Expert MoE Active 8+1 & 4-stream HC"]
+        GDN --> MOE
+        PHOTON --> MOE
     end
 
-    subgraph RUNTIME["実行ランタイム (Windows / Linux ROCm・CUDA・CPU)"]
-        C99["qwen4_hip_dispatch.c (C99 ネイティブディスパッチャ)"]
-        HIP["qwen4_hip_kernels.py (58種 HIPRTC JIT カーネル / RDNA3 sudot4)"]
-        VRAM["VRAM Pool (8 GiB: 活性層・KV・融合バッファ)"]
-        ZCRAM["Zero-Copy Host RAM (MoE Q3/INT4 重みプール)"]
+    subgraph DECODE["3. 出力・投機的デコード"]
+        MTP["MTP Head / Zero-Expand GQA Tiled BMM + Rollback"]
+        OUT["ストリーミング出力 / 最大 28.02 tok/s"]
+        MTP --> OUT
     end
 
-    subgraph DECODE["高速デコード出力"]
-        MTP["MTP 投機的デコード (Zero-Expand GQA Tiled BMM + Rollback)"]
-        OUT["トークンストリーミング出力 (最大 28.02 tok/s)"]
+    subgraph RUNTIME["4. 実行ランタイム / ROCm・CUDA・CPU"]
+        C99["qwen4_hip_dispatch.c / C99 DLL ディスパッチャ"]
+        HIP["qwen4_hip_kernels.py / 58種 HIPRTC + sudot4"]
+        VRAM["VRAM Pool 8 GiB / 活性層・KV・融合バッファ"]
+        ZCRAM["Zero-Copy Host RAM / MoE Q3・INT4 重み"]
+        C99 --> HIP
+        HIP --> VRAM
+        HIP --> ZCRAM
     end
 
     Prompt --> GDN
+    Prompt --> PHOTON
     PLE --> GDN
-    GDN --> PHOTON
-    PHOTON --> MOE
-    MOE --> HC
-    HC --> MTP
-    MTP --> OUT
+    PLE --> PHOTON
+    MOE --> MTP
+    DECODER -. "ネイティブ発火" .-> C99
 
-    C99 --> HIP
-    HIP --> VRAM
-    HIP --> ZCRAM
-    MODEL -. "ネイティブ発火" .-> C99
+    classDef inCls fill:#e8f1ff,stroke:#3b82f6,color:#0f172a
+    classDef gdnCls fill:#f1f5f9,stroke:#64748b,color:#0f172a
+    classDef phCls fill:#ecfdf5,stroke:#10b981,color:#064e3b
+    classDef rtCls fill:#fff7ed,stroke:#f97316,color:#431407
+    classDef outCls fill:#f5f3ff,stroke:#8b5cf6,color:#2e1065
+
+    class Prompt,PLE inCls
+    class GDN,MOE gdnCls
+    class PHOTON phCls
+    class C99,HIP,VRAM,ZCRAM rtCls
+    class MTP,OUT outCls
 ```
 
 ### 2. PHOTON 階層型 KV キャッシュ & Top-Down ルーティング
 
-直近 64 トークンは非圧縮のまま精密保持し、窓外は **Hard-Anchor（特異トークン保持）＋ Modern Hopfield 集約** で L1/L2 階層へ圧縮します。推論時は位置非依存の **NoPE 192 次元**でルートし、**単一 Softmax** で一括読み取りします。
+直近トークン（Sink 8 + Recent 64）は非圧縮のまま保持し、窓外は **Hard-Anchor 1 個＋要約 1 個**へ圧縮して L1/L2 階層に格納します。読み出し時は **NoPE 192 次元**で上位グループのみを辿り、未展開 L2 と展開ブロックを**単一 Softmax** へ合流させます。
 
 ```mermaid
-flowchart LR
-    TOK["過去トークン列 (K, V)"] --> WIN["直近精密ウィンドウ (64 tok / 非圧縮 Exact KV)"]
-    TOK --> BLK["窓外ブロック (16 tok 単位)"]
+flowchart TB
+    TOK["過去トークン列 (K, V)"] --> EXACT["Exact 領域 / Sink 8 + Recent 64 tok (非圧縮)"]
+    TOK --> BLK["窓外ブロック / 16 tok 単位で圧縮"]
 
-    subgraph COMP["Modern Hopfield 圧縮 (16 -> 2 Atoms)"]
-        BLK --> HA["Hard-Anchor Atom (最も特異なトークンを保持)"]
-        BLK --> MH["Weighted Hopfield Atom (鋭い温度 beta=12.0 で集約)"]
+    subgraph COMP["Needle-Aware Hopfield 圧縮 (16 -> 2 Atoms)"]
+        BLK --> HA["Hard-Anchor Atom 1個 / 特異トークンを生保持"]
+        BLK --> MH["Summary Atom 1個 / 残余トークンを重み付き集約"]
     end
 
-    HA --> L1["L1 ブロック階層"]
+    HA --> L1["L1 ブロック階層 (16 tok 単位)"]
     MH --> L1
-    L1 --> L2["L2 粗粒度サマリ階層"]
+    L1 --> L2["L2 粗粒度階層 (4ブロック = 64 tok 単位)"]
 
-    Q["デコード時 Query (T=1)"] --> NOPE["NoPE 192次元抽出 (RoPE位相打ち消し回避)"]
-    NOPE --> R2["Top-Down L2 ルーター (open_l2_ratio=0.35)"]
-    R2 --> R1["L1 選別 & 選択的 Leaf 展開 (open_leaf_blocks=12)"]
+    Q["デコード Query (T=1)"] --> NOPE["NoPE 192次元抽出 / RoPE位相打ち消し回避"]
+    NOPE --> R2["Top-Down L2 ルーター (上位 open_l2_ratio=0.35)"]
 
-    WIN --> SM["単一 Softmax 一括読み取り (Single Softmax Readout)"]
-    L2 --> SM
+    R2 -- "非選択グループ" --> SM["単一 Softmax 一括読み取り (Single Softmax Readout)"]
+    R2 -- "選択グループ" --> R1["L1 選別 & Leaf 展開 (最大 open_leaf_blocks=12)"]
+
+    L2 -. "粗粒度サマリ" .-> R2
+    EXACT --> SM
     R1 --> SM
-    SM --> ATTN["Attention 出力 (Needle 4/4 正答・KV Read 87-94% 削減)"]
+    SM --> ATTN["Attention 出力 / Needle 4/4 正答・KV Read 87.2〜93.6% 削減"]
+
+    classDef exCls fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+    classDef cmpCls fill:#fef3c7,stroke:#d97706,color:#451a03
+    classDef rtCls fill:#ecfdf5,stroke:#10b981,color:#064e3b
+    classDef outCls fill:#f5f3ff,stroke:#8b5cf6,color:#2e1065
+
+    class TOK,EXACT exCls
+    class BLK,HA,MH,L1,L2 cmpCls
+    class Q,NOPE,R2,R1 rtCls
+    class SM,ATTN outCls
 ```
 
 ### 3. 8 GiB VRAM 環境における Full-KV vs PHOTON のメモリ挙動
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph FULL["従来 Full-KV (4K〜8K 長文)"]
-        F1["KV容量: 81〜161 MiB"] --> F2["8 GiB VRAM 上限超過 (WDDM 共有メモリへスピル)"]
+        F1["KV容量: 81.2〜161.2 MiB / 毎トークン全スキャン"] --> F2["8 GiB VRAM 上限超過 / WDDM 共有メモリへスピル"]
         F2 --> F3["速度急落: 4.62〜7.10 tok/s"]
     end
 
-    subgraph PH["PHOTON 階層 KV (4K〜8K 長文 / パッチ適用後)"]
-        P1["実KV容量: 13.96〜26.46 MiB (Read 6.0〜10.4 MiB/tok)"] --> P2["8 GiB VRAM 枠内に収容維持 (スピル回避・4K MTP完走)"]
-        P2 --> P3["高速維持: 16.41〜18.35 tok/s (Full-KV比 2.31x〜3.97x)"]
+    subgraph PH["PHOTON 階層 KV (4K〜8K 長文 / パッチ後)"]
+        P1["HierKV: 14.0〜26.5 MiB / Read 6.0〜10.4 MiB"] --> P2["8 GiB VRAM 枠内に収容 / スピル回避 & 4K MTP 完走"]
+        P2 --> P3["高速維持: 16.41〜18.35 tok/s (2.31x〜3.97x)"]
     end
+
+    classDef badCls fill:#fee2e2,stroke:#ef4444,color:#7f1d1d
+    classDef goodCls fill:#dcfce7,stroke:#16a34a,color:#14532d
+
+    class F1,F2,F3 badCls
+    class P1,P2,P3 goodCls
 ```
 
 ---
@@ -236,10 +265,15 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    M0["学習済み Transformer (重み無改変)"] --> S1["Step 1: 標準 Self-Attention 層の抽出"]
-    S1 --> S2["Step 2: 階層 KV 置換 (Recent + L1/L2 Hopfield)"]
-    S2 --> S3["Step 3: 逆温度 beta_l の較正 (photon_calib.json)"]
-    S3 --> S4["Step 4: --load_calib で高速推論実行"]
+    S1["Step 1: 対象10層を抽出 / 重み無改変"] --> S2["Step 2: 階層 KV のみ置換"]
+    S2 --> S3["Step 3: 逆温度 beta_l を較正 / photon_calib.json"]
+    S3 --> S4["Step 4: PHOTON 高速推論 / --load_calib"]
+
+    classDef stCls fill:#eef2ff,stroke:#6366f1,color:#1e1b4b
+    classDef goCls fill:#ecfdf5,stroke:#10b981,color:#064e3b
+
+    class S1,S2,S3 stCls
+    class S4 goCls
 ```
 
 1. **Step 1 — 対象 Attention 層の特定**: `Qwen4-35B-A3B` では 30 層の Gated DeltaNet・MoE・HyperConnections・PLE・Vision 層を改変せず、**10 層の `Qwen4MoeTextAttention` のみ**を抽出します。
@@ -282,7 +316,7 @@ python qwen4_35b_photon_engine_v2.py \
 | [`apply_photon_needle_patch.py`](./apply_photon_needle_patch.py) | 779 | Needle 精度改善（Hard-Anchor + NoPE + `beta=12.0`）および 4K チャンクプリフィル MTP OOM 対策パッチ（コミット `1393126` にて本体へ反映・検証済み） |
 | [`qwen4_35b_photon_converter.py`](./qwen4_35b_photon_converter.py) | 643 | 10 層 Attention 向け Hopfield 逆温度 $\beta_l$ 自動キャリブレーション＆変換スクリプト（CUDA / MPS / CPU 対応） |
 | [`qwen4_35b_photon_engine.py`](./qwen4_35b_photon_engine.py) | 751 | 軽量版 PHOTON 推論エンジン（`DynamicCache` バイパス + `--offload_ple_cpu` + カスタムループ） |
-| [`photon_technical_report.md`](./photon_technical_report.md) | 240 | PHOTON の理論背景・富士通公式発表（一次情報）・変換手順・検証結果の技術リファレンス |
+| [`photon_technical_report.md`](./photon_technical_report.md) | 245 | PHOTON の理論背景・富士通公式発表（一次情報）・変換手順・検証結果の技術リファレンス |
 
 ---
 

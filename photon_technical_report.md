@@ -131,10 +131,15 @@
 
 ```mermaid
 flowchart LR
-    M0["学習済み Transformer (重み無改変)"] --> S1["Step 1: 対象 Attention 層の特定 (標準Self-Attention層のみ抽出)"]
-    S1 --> S2["Step 2: 階層 KV 置換 (convert_qwen4_to_photon / Recent + L1/L2 Hopfield)"]
-    S2 --> S3["Step 3: 少量データでキャリブレーション (calibrate_qwen4_photon -> photon_calib.json)"]
-    S3 --> S4["Step 4: 高速推論実行 (--load_calib photon_calib.json で Top-Down + Single Softmax)"]
+    S1["Step 1: 対象10層を抽出 / 重み無改変"] --> S2["Step 2: 階層 KV のみ置換"]
+    S2 --> S3["Step 3: 逆温度 beta_l を較正 / photon_calib.json"]
+    S3 --> S4["Step 4: PHOTON 高速推論 / --load_calib"]
+
+    classDef stCls fill:#eef2ff,stroke:#6366f1,color:#1e1b4b
+    classDef goCls fill:#ecfdf5,stroke:#10b981,color:#064e3b
+
+    class S1,S2,S3 stCls
+    class S4 goCls
 ```
 
 1. **Step 1: 対象 Attention 層の特定**:
