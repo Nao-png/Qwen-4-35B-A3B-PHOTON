@@ -107,6 +107,68 @@ flowchart LR
 
 ---
 
+## 既存 Transformer を PHOTON に変換する方法（重み非破壊・キャリブレーション変換）
+
+Fujitsu Kozuchi PHOTON の大きな特長は、**学習済み Transformer の重みを1ビットも破壊・再学習せず、Attention 層の KV 管理と読み出しだけを差し替えてキャリブレーションするだけで PHOTON 化できる**点にあります。
+
+```mermaid
+flowchart LR
+    M0["学習済み Transformer (重み無改変)"] --> S1["Step 1: 対象 Attention 層の特定 (標準Self-Attention層のみ抽出)"]
+    S1 --> S2["Step 2: 階層 KV 置換 (convert_qwen4_to_photon / Recent + L1/L2 Hopfield)"]
+    S2 --> S3["Step 3: 少量データでキャリブレーション (calibrate_qwen4_photon -> photon_calib.json)"]
+    S3 --> S4["Step 4: 高速推論実行 (--load_calib photon_calib.json で Top-Down + Single Softmax)"]
+```
+
+### 変換の 4 ステップ
+
+1. **Step 1: 変換対象となる Attention 層の特定**
+   - 既存モデルのうち、コンテキスト長に応じて KV キャッシュが線形増大する**標準 Self-Attention 層**のみを対象とします。
+   - `Qwen4-35B-A3B` の場合、全40層のうち 30層の `Gated DeltaNet`（線形Attention・$O(1)$状態）、256 Expert MoE、4-stream HyperConnections、20.5B N-gram PLE、Vision Tower は一切改変せず、**10層の `Qwen4MoeTextAttention` のみ**を変換対象にします。
+2. **Step 2: KV キャッシュの階層化置換（重みは完全保持）**
+   - `qwen4_35b_photon_converter.py` の `convert_qwen4_to_photon(model, cfg)` により、対象 Attention 層の計算関数を `qwen4_hopfield_photon_attention` へフック置換します。
+   - モデルの重み（`q_proj`, `k_proj`, `v_proj`, `o_proj` 等）はそのまま保持し、過去の Key / Value の保持・読み出し方式だけを「直近精密ウィンドウ（64 tok）＋ Modern Hopfield 重み付きアトム階層（L1/L2）」へ切り替えます。
+3. **Step 3: 少量データによる逆温度 $\beta_l$ のキャリブレーション**
+   - `calibrate_qwen4_photon(model, hooked, calib_ids)` を実行し、少量のキャリブレーション用テキストを用いて、**変換前（Full-KV Exact）の Attention 出力と PHOTON 階層読み出し出力の誤差が最小になるよう、各 Attention 層ごとの Hopfield 逆温度 $\beta_l$ を自動調整**します。
+   - 調整結果は軽量な JSON ファイル（`photon_calib.json`）として保存されます。
+4. **Step 4: 変換済み設定での推論実行**
+   - 保存した `photon_calib.json` を `--load_calib photon_calib.json` として推論エンジン（`qwen4_35b_photon_engine_v2.py` または `qwen4_35b_photon_engine.py`）へ渡すことで、各層最適化済みの PHOTON 階層キャッシュ＋トップダウン・ルーター＋単一 Softmax 推論が即座に動作します。
+
+### 本リポジトリでの実行コマンド例（変換 → 推論）
+
+```bash
+# 1. キャリブレーション実行（重み無改変のまま各層の beta_l を自動最適化）
+python qwen4_35b_photon_converter.py \
+  --model Qwen/Qwen4-35B-A3B \
+  --dtype bfloat16 \
+  --calibrate \
+  --save_calib photon_calib.json
+
+# 2. 保存したキャリブレーション設定を主力エンジンへ読み込んで推論
+python qwen4_35b_photon_engine_v2.py \
+  --model Qwen/Qwen4-35B-A3B \
+  --load_calib photon_calib.json \
+  --mode chat \
+  --low_ram_32gb \
+  --hip_turbo \
+  --moe_q3 \
+  --dense_q4 \
+  --open_to_leaf \
+  --prefill_chunk_size 256
+```
+
+### 他の Transformer モデル（Qwen / Llama / Gemma 等）へ応用する際のポイント
+
+本手法を `Qwen4-35B-A3B` 以外のオープンウェイト Transformer に移植する場合は、以下の 4 点をモデルの `config.json` に合わせて調整します。
+
+| 確認・調整項目 | `Qwen4-35B-A3B` での値 | 他モデルへ応用する際の実装指針 |
+| :--- | :--- | :--- |
+| **対象 Attention クラス名** | `Qwen4MoeTextAttention`（全40層中10層） | 標準 Decoder Attention（例: `LlamaAttention`, `Qwen2Attention`, `GemmaAttention`）を検出し、Linear Attention / Vision 層は除外する |
+| **GQA ヘッド構成** | `Q=16`, `KV=2`, `head_dim=256` | `num_attention_heads`, `num_key_value_heads`, `head_dim` をモデル設定から取得し、KV 圧縮・単一 Softmax の GQA グループ比率を一致させる |
+| **RoPE / NoPE 次元範囲** | `partial_rotary_factor=0.25`（先頭 64 次元が RoPE、残り 192 次元が NoPE） | 部分 RoPE モデルでは NoPE 次元でルーティングすると長距離 Needle 精度が高い。全次元 RoPE モデル（Llama 等）では `--no_nope_routing` 相当の全次元ルーティング、または RoPE 適用前（Pre-RoPE）キーでのルーティングを設計する |
+| **キャッシュ結合・リセット** | `DynamicCache` バイパス＋リングバッファ | プリフィル（`q_len > 1`）とデコード（`q_len == 1`）を分離し、バッチ切替・新規会話時に `reset_qwen4_photon_caches()` 相当で階層キャッシュを確実に初期化する |
+
+---
+
 ## リポジトリ構成
 
 | ファイル | 行数 | 役割・主な機能 |
@@ -209,17 +271,6 @@ python qwen4_35b_photon_engine_v2.py \
   --use_mtp \
   --prefill_chunk_size 256
 ```
-
-### 4. Attention 層の Hopfield 逆温度 $\beta_l$ キャリブレーション（任意）
-
-```bash
-python qwen4_35b_photon_converter.py \
-  --model Qwen/Qwen4-35B-A3B \
-  --calibrate \
-  --save_calib photon_calib.json
-```
-
-保存した `photon_calib.json` は `--load_calib photon_calib.json` で推論エンジンに読み込めます。
 
 ---
 
