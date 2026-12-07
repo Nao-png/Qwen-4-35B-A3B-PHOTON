@@ -1793,9 +1793,11 @@ extern "C" __global__ void attn_photon_l2_route_t1(
     __shared__ float s_qng[16];
     __shared__ float s_scores[256];
 
+    int nope_start = (hd > 64) ? 64 : 0;
+    bool in_nope = (d >= nope_start && d < hd);
     float q_reg[16];
     for (int g = 0; g < kv_groups; ++g) {
-        float qv = (d < hd) ? bf16_to_f32(q_rot[(kv_h * kv_groups + g) * hd + d]) : 0.0f;
+        float qv = in_nope ? bf16_to_f32(q_rot[(kv_h * kv_groups + g) * hd + d]) : 0.0f;
         q_reg[g] = qv * scaling;
         float sq = qv * qv;
         #pragma unroll
@@ -1813,7 +1815,7 @@ extern "C" __global__ void attn_photon_l2_route_t1(
         float best = -1e30f;
         for (int a = 0; a < a2; ++a) {
             unsigned long long base_idx = ((unsigned long long)(kv_h * cap_l2 + g2) * a2 + a);
-            float kv = (d < hd) ? bf16_to_f32(l2_k[base_idx * hd + d]) : 0.0f;
+            float kv = in_nope ? bf16_to_f32(l2_k[base_idx * hd + d]) : 0.0f;
             float rv = l2_r[base_idx];
             for (int g = 0; g < kv_groups; ++g) {
                 float p = (d < hd) ? (q_reg[g] * kv) : 0.0f;
@@ -8382,6 +8384,7 @@ class HipFastT1Runner:
                 pc.initialized
                 and pc.buf_dtype == torch.bfloat16
                 and not pc.cfg.open_to_leaf
+                and bool(getattr(pc.cfg, "use_nope_routing", True))
                 and pc._active_snapshot is None
                 and pc.num_l2 <= 256
                 and hd <= 256
@@ -8496,6 +8499,7 @@ class HipFastT1Runner:
                     pcache.initialized
                     and pcache.buf_dtype == torch.bfloat16
                     and not pcache.cfg.open_to_leaf
+                    and bool(getattr(pcache.cfg, "use_nope_routing", True))
                     and pcache._active_snapshot is None
                     and pcache.num_l2 <= 256
                     and head_dim <= 256
@@ -8846,6 +8850,7 @@ class HipFastT1Runner:
                 pc.initialized
                 and pc.buf_dtype == torch.bfloat16
                 and not pc.cfg.open_to_leaf
+                and bool(getattr(pc.cfg, "use_nope_routing", True))
                 and pc.num_l2 <= 256
                 and hd <= 256
                 and pc.sink_len == pc.cfg.sink_tokens
@@ -9002,6 +9007,7 @@ class HipFastT1Runner:
                     pcache.initialized
                     and pcache.buf_dtype == torch.bfloat16
                     and not pcache.cfg.open_to_leaf
+                    and bool(getattr(pcache.cfg, "use_nope_routing", True))
                     and pcache.num_l2 <= 256
                     and head_dim <= 256
                 )
@@ -9507,12 +9513,14 @@ class HipFastMTPRunner:
         self._short_vocab_base_len: int = 0
         self._short_vocab_active_len: int = 0
         self._short_vocab_base_set: set = set()
+        self._short_vocab_seen: set = set()
         if self.lm_is_q4 and tokenizer is not None:
             sv_np = build_mtp_short_vocab_ids(tokenizer, offload_dir=offload_dir)
             if sv_np is not None and sv_np.size > 0:
                 self._short_vocab_base_len = int(sv_np.size)
                 self._short_vocab_active_len = self._short_vocab_base_len
                 self._short_vocab_base_set = set(int(x) for x in sv_np.tolist())
+                self._short_vocab_seen = set(self._short_vocab_base_set)
                 self._short_vocab_gpu = torch.empty((self._short_vocab_base_len + 1024,), dtype=torch.int32, device=d)
                 self._short_vocab_gpu[: self._short_vocab_base_len].copy_(torch.from_numpy(sv_np))
                 n_chunks_lm = self.H >> 5
@@ -9536,6 +9544,8 @@ class HipFastMTPRunner:
     def reset_kv(self) -> None:
         self._kv_len = 0
         self.mtp_head._kv_len = 0
+        self._short_vocab_active_len = self._short_vocab_base_len
+        self._short_vocab_seen = set(self._short_vocab_base_set)
 
     def truncate_kv(self, new_len: int) -> None:
         self._kv_len = max(0, min(int(new_len), self._kv_len))
@@ -9569,19 +9579,22 @@ class HipFastMTPRunner:
         if token_ids.shape[1] == 0:
             return
         if self._short_vocab_gpu is not None:
-            extras: List[int] = []
-            seen = set(self._short_vocab_base_set)
-            for tid_v in token_ids[0].tolist():
-                ti = int(tid_v)
-                if 0 <= ti < self.lm_head.out_features and ti not in seen:
-                    seen.add(ti)
-                    extras.append(ti)
-                    if len(extras) >= 1024:
-                        break
-            if extras:
-                t_ext = torch.tensor(extras, dtype=torch.int32)
-                self._short_vocab_gpu[self._short_vocab_base_len : self._short_vocab_base_len + len(extras)].copy_(t_ext)
-            self._short_vocab_active_len = self._short_vocab_base_len + len(extras)
+            max_extra = max(0, (self._short_vocab_base_len + 1024) - self._short_vocab_active_len)
+            if max_extra > 0:
+                extras: List[int] = []
+                seen = self._short_vocab_seen
+                for tid_v in token_ids[0].tolist():
+                    ti = int(tid_v)
+                    if 0 <= ti < self.lm_head.out_features and ti not in seen:
+                        seen.add(ti)
+                        extras.append(ti)
+                        if len(extras) >= max_extra:
+                            break
+                if extras:
+                    t_ext = torch.tensor(extras, dtype=torch.int32)
+                    start_idx = self._short_vocab_active_len
+                    self._short_vocab_gpu[start_idx : start_idx + len(extras)].copy_(t_ext)
+                    self._short_vocab_active_len = start_idx + len(extras)
         self.mtp_head._kv_k = self._kv_k
         self.mtp_head._kv_v = self._kv_v
         self.mtp_head._kv_cap = self._kv_cap
@@ -9863,7 +9876,8 @@ def _self_test_all_kernels() -> None:
     out_gdn = torch.empty((T, vh * vd), dtype=torch.bfloat16, device=dev)
 
     hip.launch_gdn_recurrence_gated_norm(
-        qkv, z, b_t, a_t, A_log, dt_bias, norm_w, state, inter, out_gdn, T, kh, vh, kd, vd, 1e-6
+        qkv, z, b_t, a_t, A_log, dt_bias, norm_w, state, inter, out_gdn, T, kh, vh, kd, vd, 1e-6,
+        use_sigmoid_gate=False,
     )
 
     # PyTorch reference for GDN recurrence + gated norm
